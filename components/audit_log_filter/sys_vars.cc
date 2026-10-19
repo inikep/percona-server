@@ -277,6 +277,12 @@ TYPE_LIB audit_log_filter_strategy_typelib = {
     "audit_log_filter_strategy_typelib", audit_log_filter_strategy_names,
     nullptr};
 
+/*
+  Persisted values are applied while the component variables are registered,
+  before the component instance is created, so the update callbacks below must
+  not assume the instance exists. Without an instance there is nothing to
+  rotate or invalidate yet, and the logs are pruned after the next rotation.
+*/
 void max_size_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
                           const void *save) {
   const auto *val = static_cast<const ulonglong *>(save);
@@ -284,7 +290,9 @@ void max_size_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
 
   if (*val > 0) {
     log_prune_seconds = 0;
-    get_audit_log_filter_instance()->on_audit_log_prune_requested();
+    if (auto *instance = get_audit_log_filter_instance(); instance != nullptr) {
+      instance->on_audit_log_prune_requested();
+    }
   }
 }
 
@@ -295,7 +303,9 @@ void prune_seconds_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
 
   if (*val > 0) {
     log_max_size = 0;
-    get_audit_log_filter_instance()->on_audit_log_prune_requested();
+    if (auto *instance = get_audit_log_filter_instance(); instance != nullptr) {
+      instance->on_audit_log_prune_requested();
+    }
   }
 }
 
@@ -306,7 +316,9 @@ void event_mode_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
   *static_cast<ulong *>(val_ptr) = new_val;
 
   if (old_val != new_val) {
-    get_audit_log_filter_instance()->invalidate_audit_rules();
+    if (auto *instance = get_audit_log_filter_instance(); instance != nullptr) {
+      instance->invalidate_audit_rules();
+    }
     SysVars::bump_filter_rule_generation();
   }
 }
@@ -401,7 +413,9 @@ void password_history_keep_days_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
                                             const void *save) {
   const auto *val = static_cast<const ulonglong *>(save);
   *static_cast<ulonglong *>(val_ptr) = *val;
-  get_audit_log_filter_instance()->on_encryption_password_prune_requested();
+  if (auto *instance = get_audit_log_filter_instance(); instance != nullptr) {
+    instance->on_encryption_password_prune_requested();
+  }
 }
 
 int format_unix_timestamp_check_func(MYSQL_THD thd, SYS_VAR *var, void *save,
@@ -422,9 +436,11 @@ void format_unix_timestamp_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
   if (json_with_unix_timestamp != new_val) {
     *static_cast<bool *>(val_ptr) = new_val;
 
-    if (SysVars::get_format_type() == AuditLogFormatType::Json ||
-        SysVars::get_format_type() == AuditLogFormatType::Jsonl) {
-      get_audit_log_filter_instance()->on_audit_log_rotate_requested();
+    auto *instance = get_audit_log_filter_instance();
+    if (instance != nullptr &&
+        (SysVars::get_format_type() == AuditLogFormatType::Json ||
+         SysVars::get_format_type() == AuditLogFormatType::Jsonl)) {
+      instance->on_audit_log_rotate_requested();
     }
   }
 }
