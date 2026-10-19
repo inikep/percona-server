@@ -422,6 +422,12 @@ size_t LogWriterFile::write_padding() {
   return written_size;
 }
 
+CurrentLog LogWriterFile::get_current_log() const {
+  std::lock_guard<std::mutex> write_guard{m_write_mutex};
+  return {m_file_handle.get_file_path().filename().string(),
+          m_is_opened && m_is_log_empty};
+}
+
 uint64_t LogWriterFile::get_log_size() const noexcept {
   std::lock_guard<std::mutex> write_guard{m_write_mutex};
   return do_get_log_size();
