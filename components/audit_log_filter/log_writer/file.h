@@ -72,6 +72,7 @@ class LogWriter<AuditLogHandlerType::File> : public LogWriterBase {
    * @return Current log file size in bytes
    */
   [[nodiscard]] uint64_t get_log_size() const noexcept override;
+  [[nodiscard]] CurrentLog get_current_log() const override;
 
   /**
    * @brief Prune outdated log files.

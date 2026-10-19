@@ -18,6 +18,7 @@
 #include "components/audit_log_filter/audit_error_log.h"
 #include "components/audit_log_filter/audit_keyring.h"
 #include "components/audit_log_filter/audit_psi_info.h"
+#include "components/audit_log_filter/log_writer/file_name.h"
 
 #include "rapidjson/document.h"
 #include "rapidjson/reader.h"
@@ -32,7 +33,10 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
+#include "components/audit_log_filter/log_writer/base.h"
+#include "my_dbug.h"
 
 namespace {
 
@@ -98,9 +102,64 @@ class AuditJsonFirstTimestampHandler
   bool m_array_open = false;
 };
 
+/**
+  Checks if the log file name is the name of the current log, the configured
+  file name with the optional compression and encryption suffixes.
+*/
+bool is_current_log_name(const std::string &log_name) {
+  auto name = std::filesystem::path{log_name};
+
+  if (name.extension() == ".enc") {
+    // Drop ".enc" and the encryption options timestamp before it
+    name.replace_extension();
+    name.replace_extension();
+  }
+
+  if (name.extension() == ".gz") {
+    name.replace_extension();
+  }
+
+  return name ==
+         std::filesystem::path{audit_log_filter::SysVars::get_file_name()}
+             .filename();
+}
+
 }  // namespace
 
 namespace audit_log_filter {
+
+namespace {
+std::shared_ptr<FileInfo> make_file_info(const std::string &name,
+                                         bool is_current [[maybe_unused]]) {
+  const bool encrypted = name.find(".enc") != std::string::npos;
+  const auto options_id = audit_keyring::get_options_id_for_file_name(name);
+  if (encrypted && options_id.empty()) return nullptr;
+  auto info = std::make_shared<FileInfo>(
+      name, options_id, name.find(".gz") != std::string::npos, encrypted);
+  if (encrypted) {
+    info->encryption_options =
+        audit_keyring::get_encryption_options(options_id);
+    if (!info->encryption_options) return nullptr;
+  }
+  return info;
+}
+
+std::shared_ptr<FileInfo> read_file_info(
+    const std::string &name, bool is_current [[maybe_unused]],
+    json_reader::AuditJsonReadStream &stream) {
+  auto info = make_file_info(name, is_current);
+  if (!info) return nullptr;
+  if (!stream.open(info.get())) return nullptr;
+  auto close_stream = create_scope_guard([&] { stream.close(); });
+  rapidjson::Reader parser;
+  AuditJsonFirstTimestampHandler handler;
+  parser.Parse(stream, handler);
+  if (stream.has_error()) return nullptr;
+  info->first_timestamp = std::move(handler.timestamp);
+  return info;
+}
+
+}  // namespace
 
 void AuditLogReader::set_files_to_read_list(
     AuditLogReaderContext *const reader_context) noexcept {
@@ -113,8 +172,11 @@ void AuditLogReader::set_files_to_read_list(
     auto next_item = std::next(item);
     bool is_last_item = next_item == m_timestamp_to_file_map.cend();
 
-    if (is_last_item || reader_context->next_event_bookmark.timestamp <=
-                            next_item->second->first_timestamp) {
+    // The current log has no first timestamp while it has no records, its
+    // records are later than all others
+    if (is_last_item || next_item->second->first_timestamp.empty() ||
+        reader_context->next_event_bookmark.timestamp <=
+            next_item->second->first_timestamp) {
       const auto &file_info = item->second;
 
       if (file_info->is_encrypted && file_info->encryption_options == nullptr) {
@@ -130,159 +192,86 @@ void AuditLogReader::reset() noexcept { m_reload_requested = true; }
 
 bool AuditLogReader::init() noexcept {
   if (SysVars::get_format_type() != AuditLogFormatType::Json &&
-      SysVars::get_format_type() != AuditLogFormatType::Jsonl) {
-    // Not supported for other log formats
+      SysVars::get_format_type() != AuditLogFormatType::Jsonl)
     return true;
-  }
-
   std::unique_lock lock(m_reader_mutex);
 
-  if (!m_reload_requested) {
+  const bool reload = m_reload_requested;
+  if (!reload && m_current_log_has_timestamp) return true;
+  const auto current_log = m_writer.get_current_log();
+  const auto &current_name = current_log.name;
+  if (!reload && current_log.empty && m_current_log_empty) return true;
+  m_current_log_empty = current_log.empty;
+
+  const auto &dir = SysVars::get_file_dir();
+  json_reader::AuditJsonReadStream stream;
+  if (!stream.init()) return false;
+  std::error_code ec;
+
+  // A completed scan can precede the first write to the current file.
+  // Probe only that path until its timestamp becomes available.
+  if (!reload) {
+    DBUG_EXECUTE_IF("audit_log_filter_fail_current_probe", { return false; });
+    if (!current_name.empty() &&
+        std::filesystem::is_regular_file(
+            std::filesystem::path{dir} / current_name, ec)) {
+      auto info = read_file_info(current_name, true, stream);
+      if (info && !info->first_timestamp.empty()) {
+        m_timestamp_to_file_map[LogFileTimestamp(current_name)] =
+            std::move(info);
+        m_current_log_has_timestamp = true;
+      }
+    }
     return true;
   }
 
-  my_service<SERVICE_TYPE(mysql_current_thread_reader)> thd_reader_srv(
-      "mysql_current_thread_reader", SysVars::get_comp_registry_srv());
-
-  MYSQL_THD thd = nullptr;
-
-  if (thd_reader_srv->get(&thd) == 1 || thd == nullptr) {
-    return false;
+  DBUG_EXECUTE_IF("audit_log_filter_fail_directory_scan", { return false; });
+  auto stem = std::filesystem::path{SysVars::get_file_name()};
+  while (stem.has_extension()) stem.replace_extension();
+  std::unordered_set<std::string> names;
+  std::filesystem::directory_iterator it{dir, ec};
+  for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+    const auto name = it->path().filename().string();
+    if (name.find(stem) == std::string::npos) continue;
+    if (it->is_regular_file(ec)) names.insert(name);
+    if (ec) return false;
   }
+  if (ec) return false;
 
-  auto json_reader_stream =
-      std::make_unique<json_reader::AuditJsonReadStream>();
+  std::erase_if(m_archives, [&](const auto &entry) {
+    return !names.contains(entry.first);
+  });
 
-  if (!json_reader_stream->init()) {
-    return false;
-  }
-
-  const auto log_current_file_name = SysVars::get_file_name();
-  auto log_base_file_name = std::filesystem::path{log_current_file_name};
-
-  while (log_base_file_name.has_extension()) {
-    log_base_file_name.replace_extension();
-  }
-
-  std::vector<std::string> all_files;
-  bool have_complete_file_snapshot = true;
-
-  std::error_code ec;
-  auto it = std::filesystem::directory_iterator{SysVars::get_file_dir(), ec};
-
-  if (ec) {
-    return false;
-  }
-
-  for (; it != std::filesystem::directory_iterator{}; it.increment(ec)) {
-    const auto &entry = *it;
-    auto log_name = entry.path().filename().string();
-
-    std::error_code entry_ec;
-    if (entry.is_regular_file(entry_ec) && !entry_ec &&
-        log_name.find(log_base_file_name) != std::string::npos) {
-      all_files.push_back(std::move(log_name));
-    } else if (entry_ec) {
-      have_complete_file_snapshot = false;
-    }
-  }
-
-  if (ec) {
-    have_complete_file_snapshot = false;
-  }
-
-  std::vector<std::string> new_files;
-  std::vector<std::string> removed_files;
-
-  std::copy_if(std::cbegin(all_files), std::cend(all_files),
-               std::back_inserter(new_files), [this](const auto &name) {
-                 return !std::any_of(std::cbegin(m_timestamp_to_file_map),
-                                     std::cend(m_timestamp_to_file_map),
-                                     [&name](const auto &entry) {
-                                       return entry.second->name == name;
-                                     });
-               });
-
-  if (have_complete_file_snapshot) {
-    std::for_each(
-        std::cbegin(m_timestamp_to_file_map),
-        std::cend(m_timestamp_to_file_map),
-        [&all_files, &removed_files](const auto &pair) {
-          if (!std::any_of(std::cbegin(all_files), std::cend(all_files),
-                           [&pair](const auto &name) {
-                             return name == pair.second->name;
-                           })) {
-            removed_files.push_back(pair.second->name);
-          }
-        });
-  }
-
-  for (const auto &log_name : new_files) {
-    bool is_compressed = log_name.find(".gz") != std::string::npos;
-    bool is_encrypted = log_name.find(".enc") != std::string::npos;
-
-    auto encryption_options_id =
-        audit_keyring::get_options_id_for_file_name(log_name);
-
-    assert(!is_encrypted || !encryption_options_id.empty());
-
-    auto file_info = std::make_shared<FileInfo>(log_name, encryption_options_id,
-                                                is_compressed, is_encrypted);
-
-    if (file_info->is_encrypted && !file_info->encryption_options_id.empty()) {
-      file_info->encryption_options = audit_keyring::get_encryption_options(
-          file_info->encryption_options_id);
-
-      if (file_info->encryption_options == nullptr) {
-        continue;
+  decltype(m_timestamp_to_file_map) files;
+  bool current_ready =
+      SysVars::get_handler_type() == AuditLogHandlerType::Syslog;
+  for (const auto &name : names) {
+    const bool current = is_current_log_name(name);
+    if (!current && !log_writer::FileName::from_path(name).is_rotated())
+      continue;
+    std::shared_ptr<FileInfo> info;
+    if (current) {
+      info = current_log.empty && name == current_name
+                 ? make_file_info(name, true)
+                 : read_file_info(name, true, stream);
+      if (!info) continue;
+      current_ready |= !info->first_timestamp.empty();
+    } else {
+      const auto cached = m_archives.find(name);
+      if (cached != m_archives.end()) {
+        info = cached->second;
+      } else {
+        info = read_file_info(name, false, stream);
+        if (!info) continue;
+        m_archives.emplace(name, info);
       }
+      if (info->first_timestamp.empty()) continue;
     }
-
-    if (!json_reader_stream->open(file_info.get())) {
-      continue;
-    }
-
-    auto json_reader_guard =
-        create_scope_guard([&] { json_reader_stream->close(); });
-
-    rapidjson::Reader json_reader;
-    AuditJsonFirstTimestampHandler first_timestamp_handler;
-    json_reader.Parse(*json_reader_stream, first_timestamp_handler);
-
-    if (first_timestamp_handler.timestamp.empty()) {
-      continue;
-    }
-
-    file_info->first_timestamp = first_timestamp_handler.timestamp;
-
-    try {
-      auto ts = LogFileTimestamp(log_name);
-      m_timestamp_to_file_map.emplace(std::move(ts), std::move(file_info));
-    } catch (const std::exception &e) {
-      LogComponentErr(WARNING_LEVEL, ER_AUDIT_LOG_FILE_NAME_PARSE_FAILURE,
-                      log_name.c_str(), e.what());
-    } catch (...) {
-      LogComponentErr(WARNING_LEVEL,
-                      ER_AUDIT_LOG_FILE_NAME_UNKNOWN_PARSE_FAILURE,
-                      log_name.c_str());
-    }
+    files.emplace(LogFileTimestamp(name), std::move(info));
   }
 
-  for (const auto &log_name : removed_files) {
-    auto it = std::find_if(
-        std::cbegin(m_timestamp_to_file_map),
-        std::cend(m_timestamp_to_file_map),
-        [log_name](const auto &pair) { return pair.second->name == log_name; });
-
-    if (it != std::cend(m_timestamp_to_file_map)) {
-      m_timestamp_to_file_map.erase(it);
-    }
-  }
-
-  if (!have_complete_file_snapshot) {
-    return false;
-  }
-
+  m_timestamp_to_file_map.swap(files);
+  m_current_log_has_timestamp = current_ready;
   m_reload_requested = false;
   return true;
 }
@@ -294,6 +283,8 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
     return false;
   }
 
+  const bool skip_empty =
+      std::exchange(reader_context->skip_empty_current, false);
   reader_context->is_batch_end = false;
   reader_context->audit_json_handler->iterative_parse_init();
 
@@ -307,6 +298,10 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
 
       reader_context->current_file = reader_context->files_to_read.front();
       reader_context->files_to_read.pop_front();
+      if (skip_empty && reader_context->current_file->first_timestamp.empty()) {
+        reader_context->current_file.reset();
+        continue;
+      }
 
       if (!reader_context->audit_json_read_stream->open(
               reader_context->current_file.get())) {
@@ -370,7 +365,7 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
 
 AuditLogReaderContext *AuditLogReader::init_reader_session(
     MYSQL_THD thd, const AuditLogReaderArgs *reader_args) noexcept {
-  if (m_reload_requested && !init()) {
+  if ((m_reload_requested || !m_current_log_has_timestamp) && !init()) {
     return nullptr;
   }
 
@@ -383,6 +378,7 @@ AuditLogReaderContext *AuditLogReader::init_reader_session(
 
   reader_context->next_event_bookmark.timestamp = reader_args->timestamp;
   reader_context->next_event_bookmark.id = reader_args->id;
+  reader_context->skip_empty_current = m_current_log_empty;
   set_files_to_read_list(reader_context.get());
 
   auto read_buff_size = SysVars::get_read_buffer_size(thd);
