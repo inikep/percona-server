@@ -56,6 +56,7 @@
 #include <scope_guard.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -181,6 +182,9 @@ class EventsConsumer {
   }
 };
 
+// Set when the component has registered the AUDIT_ABORT_EXEMPT privilege
+std::atomic<bool> abort_exempt_privilege_registered{false};
+
 bool init_abort_exempt_privilege() {
   my_service<SERVICE_TYPE(dynamic_privilege_register)> reg_priv_srv(
       "dynamic_privilege_register", SysVars::get_comp_registry_srv());
@@ -188,6 +192,7 @@ bool init_abort_exempt_privilege() {
   if (reg_priv_srv.is_valid() &&
       reg_priv_srv->register_privilege(STRING_WITH_LEN("AUDIT_ABORT_EXEMPT")) ==
           0) {
+    abort_exempt_privilege_registered = true;
     return true;
   }
 
@@ -195,12 +200,45 @@ bool init_abort_exempt_privilege() {
 }
 
 void deinit_abort_exempt_privilege() {
+  // The component has not registered the privilege when INSTALL COMPONENT
+  // unloads it again, see register_abort_exempt_privilege_after_install()
+  if (!abort_exempt_privilege_registered.exchange(false)) return;
+
   my_service<SERVICE_TYPE(dynamic_privilege_register)> reg_priv_srv(
       "dynamic_privilege_register", SysVars::get_comp_registry_srv());
 
   if (reg_priv_srv.is_valid()) {
     reg_priv_srv->unregister_privilege(STRING_WITH_LEN("AUDIT_ABORT_EXEMPT"));
   }
+}
+
+/*
+  The server may know the privilege already, from the grants it has read at
+  startup, and registering it again does not tell. INSTALL COMPONENT can
+  still fail after the component is initialized, and unloads it then. The
+  component could not put the privilege back as it was, so it registers the
+  privilege only once the statement can no longer unload it.
+*/
+void register_abort_exempt_privilege_after_install() noexcept {
+  if (!init_abort_exempt_privilege()) {
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_PRIV_FAILURE);
+  }
+}
+
+// The session which executes the statement with this SQL command, if the
+// calling thread is one
+MYSQL_THD get_thd_executing(enum_sql_command sql_command) noexcept {
+  MYSQL_THD thd = nullptr;
+  uint32_t sql_command_id = 0;
+
+  if (mysql_service_mysql_current_thread_reader->get(&thd) == 0 &&
+      thd != nullptr &&
+      !mysql_service_mysql_thd_attributes->get(thd, "sql_command_id",
+                                               &sql_command_id) &&
+      sql_command_id == static_cast<uint32_t>(sql_command)) {
+    return thd;
+  }
+  return nullptr;
 }
 
 mysql_service_status_t get_sql_command(MYSQL_THD thd,
@@ -304,8 +342,17 @@ AuditLogFilter *get_audit_log_filter_instance() noexcept {
 #define DECLARE_AUDIT_UDF_INIT(NAME)                                      \
   PLUGIN_EXPORT                                                           \
   bool NAME##_udf_init(UDF_INIT *initid, UDF_ARGS *args, char *message) { \
-    return audit_log_filter::AuditUdf::NAME##_udf_init(                   \
-        audit_log_filter->get_udf(), initid, args, message);              \
+    if (audit_log_filter == nullptr) {                                    \
+      std::strcpy(message, "Audit log filter is unavailable");            \
+      return true;                                                        \
+    }                                                                     \
+    audit_log_filter::AuditUdf::udf_call_started();                       \
+    if (audit_log_filter::AuditUdf::NAME##_udf_init(                      \
+            audit_log_filter->get_udf(), initid, args, message)) {        \
+      audit_log_filter::AuditUdf::udf_call_ended();                       \
+      return true;                                                        \
+    }                                                                     \
+    return false;                                                         \
   }
 
 #define DECLARE_AUDIT_UDF_STR_FUNC(NAME)                                       \
@@ -313,6 +360,10 @@ AuditLogFilter *get_audit_log_filter_instance() noexcept {
   char *NAME##_udf(UDF_INIT *initid, UDF_ARGS *args, char *result,             \
                    unsigned long *length, unsigned char *is_null,              \
                    unsigned char *error) {                                     \
+    if (audit_log_filter == nullptr) {                                        \
+      *error = 1;                                                             \
+      return nullptr;                                                         \
+    }                                                                         \
     return audit_log_filter::AuditUdf::NAME##_udf(audit_log_filter->get_udf(), \
                                                   initid, args, result,        \
                                                   length, is_null, error);     \
@@ -322,6 +373,10 @@ AuditLogFilter *get_audit_log_filter_instance() noexcept {
   PLUGIN_EXPORT                                                        \
   long long NAME##_udf(UDF_INIT *initid, UDF_ARGS *args,               \
                        unsigned char *is_null, unsigned char *error) { \
+    if (audit_log_filter == nullptr) {                                        \
+      *error = 1;                                                             \
+      return 0;                                                               \
+    }                                                                         \
     return audit_log_filter::AuditUdf::NAME##_udf(                     \
         audit_log_filter->get_udf(), initid, args, is_null, error);    \
   }
@@ -330,6 +385,7 @@ AuditLogFilter *get_audit_log_filter_instance() noexcept {
   PLUGIN_EXPORT                                            \
   void NAME##_udf_deinit(UDF_INIT *initid) {               \
     audit_log_filter::AuditUdf::NAME##_udf_deinit(initid); \
+    audit_log_filter::AuditUdf::udf_call_ended();          \
   }
 
 #define DECLARE_AUDIT_STR_UDF(NAME) \
@@ -419,11 +475,6 @@ mysql_service_status_t audit_log_filter_init() try {
                                       SysVars::get_encryption_type() !=
                                           AuditLogEncryptionType::None);
 
-  if (!init_abort_exempt_privilege()) {
-    LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_PRIV_FAILURE);
-    return 1;
-  }
-
   auto audit_udf = std::make_unique<AuditUdf>();
 
   if (audit_udf == nullptr) {
@@ -482,6 +533,17 @@ mysql_service_status_t audit_log_filter_init() try {
     return 1;
   }
 
+  // In INSTALL COMPONENT the privilege is registered when the statement
+  // ends, see register_abort_exempt_privilege_after_install(). Otherwise
+  // register it now, when nothing else can fail, so that a failed
+  // initialization leaves the privilege as it was.
+  if (get_thd_executing(SQLCOM_INSTALL_COMPONENT) == nullptr &&
+      !init_abort_exempt_privilege()) {
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_PRIV_FAILURE);
+    local_audit_log_filter->deinit();
+    return 1;
+  }
+
   if (SysVars::get_log_disabled()) {
     LogComponentErr(WARNING_LEVEL, ER_AUDIT_INIT_DISABLED_WARN);
   } else {
@@ -522,6 +584,19 @@ mysql_service_status_t audit_log_filter_init() try {
 mysql_service_status_t audit_log_filter_deinit() try {
   if (audit_log_filter == nullptr) {
     return 0;
+  }
+
+  // UNINSTALL COMPONENT keeps a component whose deinit fails, so the UDFs
+  // stay while a statement uses one, and the statement can be repeated. When
+  // INSTALL COMPONENT is rolled back or the server shuts down, the component
+  // is unloaded anyway, so unregister what can be and tear down the rest.
+  const bool is_uninstall =
+      get_thd_executing(SQLCOM_UNINSTALL_COMPONENT) != nullptr;
+
+  if (!audit_log_filter->get_udf()->deinit(is_uninstall)) {
+    if (is_uninstall) return 1;
+    LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
+                    "Audit log filter UDFs which are in use stay registered");
   }
 
   audit_log_filter->send_audit_stop_event();
@@ -575,41 +650,49 @@ bool AuditLogFilter::init() noexcept {
           "global_grants_check",
           reinterpret_cast<my_h_service *>(
               const_cast<SERVICE_TYPE_NO_CONST(global_grants_check) **>(
-                  &m_grants_check_srv))) == 1) {
+                  &m_grants_check_srv))) == 1 ||
+      m_security_context_srv == nullptr ||
+      m_security_context_opts_srv == nullptr || m_grants_check_srv == nullptr) {
+    // deinit() is not called for an object which is not initialized
+    release_services();
     return false;
   }
 
-  return m_security_context_srv != nullptr &&
-         m_security_context_opts_srv != nullptr &&
-         m_grants_check_srv != nullptr;
+  return true;
+}
+
+void AuditLogFilter::release_services() noexcept {
+  const auto *reg_srv = SysVars::get_comp_registry_srv();
+
+  if (m_security_context_srv != nullptr) {
+    reg_srv->release(reinterpret_cast<my_h_service>(
+        const_cast<SERVICE_TYPE_NO_CONST(mysql_thd_security_context) *>(
+            m_security_context_srv)));
+    m_security_context_srv = nullptr;
+  }
+  if (m_security_context_opts_srv != nullptr) {
+    reg_srv->release(reinterpret_cast<my_h_service>(
+        const_cast<SERVICE_TYPE_NO_CONST(mysql_security_context_options) *>(
+            m_security_context_opts_srv)));
+    m_security_context_opts_srv = nullptr;
+  }
+  if (m_grants_check_srv != nullptr) {
+    reg_srv->release(reinterpret_cast<my_h_service>(
+        const_cast<SERVICE_TYPE_NO_CONST(global_grants_check) *>(
+            m_grants_check_srv)));
+    m_grants_check_srv = nullptr;
+  }
 }
 
 void AuditLogFilter::deinit() noexcept {
   m_is_active = false;
-  m_audit_udf->deinit();
   m_log_writer->close();
-
-  const auto *reg_srv = SysVars::get_comp_registry_srv();
-  reg_srv->release(reinterpret_cast<my_h_service>(
-      const_cast<SERVICE_TYPE_NO_CONST(mysql_thd_security_context) *>(
-          m_security_context_srv)));
-  reg_srv->release(reinterpret_cast<my_h_service>(
-      const_cast<SERVICE_TYPE_NO_CONST(mysql_security_context_options) *>(
-          m_security_context_opts_srv)));
-  reg_srv->release(reinterpret_cast<my_h_service>(
-      const_cast<SERVICE_TYPE_NO_CONST(global_grants_check) *>(
-          m_grants_check_srv)));
+  release_services();
 }
 
 void AuditLogFilter::prune_after_install() noexcept {
-  MYSQL_THD thd = nullptr;
-  uint32_t sql_command_id = 0;
-
-  if (mysql_service_mysql_current_thread_reader->get(&thd) == 0 &&
-      thd != nullptr &&
-      !mysql_service_mysql_thd_attributes->get(thd, "sql_command_id",
-                                               &sql_command_id) &&
-      sql_command_id == SQLCOM_INSTALL_COMPONENT) {
+  if (MYSQL_THD thd = get_thd_executing(SQLCOM_INSTALL_COMPONENT);
+      thd != nullptr) {
     m_install_connection_id = thd->thread_id();
   }
 }
@@ -633,6 +716,8 @@ void AuditLogFilter::handle_install_end(
     m_install_connection_id = kNoInstallConnection;
 
     if (event->status == 0) {
+      register_abort_exempt_privilege_after_install();
+
       const auto pending = SysVars::take_pending_prune();
 
       if (pending.logs) {
@@ -643,8 +728,10 @@ void AuditLogFilter::handle_install_end(
       }
     }
   } else if (event->event_subclass == EVENT_TRACKING_QUERY_STATUS_END) {
-    // Another top level statement: the end of the install was not seen
+    // Another top level statement: the end of the install was not seen, and
+    // it has not unloaded the component
     m_install_connection_id = kNoInstallConnection;
+    register_abort_exempt_privilege_after_install();
   }
 }
 

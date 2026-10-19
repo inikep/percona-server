@@ -251,13 +251,19 @@ class AuditLogFilter {
 
  private:
   /**
-   * @brief Prune as prune_after_install() asked, if the event is the
-   *        successful end of that INSTALL COMPONENT statement.
+   * @brief Prune as prune_after_install() asked and register the
+   *        AUDIT_ABORT_EXEMPT privilege, if the event is the successful end
+   *        of that INSTALL COMPONENT statement.
    *
    * @param event Query event info
    */
   void handle_install_end(
       const mysql_event_tracking_query_data *event) noexcept;
+
+  /**
+   * @brief Release the services acquired by init().
+   */
+  void release_services() noexcept;
 
   std::unique_ptr<AuditRuleRegistry> m_audit_rules_registry;
   std::unique_ptr<AuditUdf> m_audit_udf;
@@ -270,9 +276,10 @@ class AuditLogFilter {
   // The session installing the component, until its statement ends
   std::atomic<uint64_t> m_install_connection_id{kNoInstallConnection};
 
-  SERVICE_TYPE(mysql_thd_security_context) * m_security_context_srv;
-  SERVICE_TYPE(mysql_security_context_options) * m_security_context_opts_srv;
-  SERVICE_TYPE(global_grants_check) * m_grants_check_srv;
+  SERVICE_TYPE(mysql_thd_security_context) * m_security_context_srv{nullptr};
+  SERVICE_TYPE(mysql_security_context_options) * m_security_context_opts_srv{
+                                                     nullptr};
+  SERVICE_TYPE(global_grants_check) * m_grants_check_srv{nullptr};
 };
 
 /**
