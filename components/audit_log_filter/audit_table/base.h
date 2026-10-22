@@ -25,6 +25,7 @@
 namespace audit_log_filter::audit_table {
 
 inline constexpr const size_t kAuditFieldLengthUsername = 32;
+inline constexpr size_t kAuditFieldUsernameBytes = 4 * kAuditFieldLengthUsername;
 inline constexpr const size_t kAuditFieldLengthUserhost = 255;
 inline constexpr const size_t kAuditFieldLengthFiltername = 255;
 inline constexpr const size_t kAuditFieldLengthFilter = 16 * 1024;
@@ -42,6 +43,9 @@ struct TableAccessContext {
 
   TableAccessContext() = default;
   ~TableAccessContext();
+
+  // Return true only if the entire value was stored in the field.
+  [[nodiscard]] bool set_string(size_t field, const std::string &value) const;
 };
 
 /**
