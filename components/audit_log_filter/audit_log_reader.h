@@ -66,6 +66,7 @@ struct AuditLogReaderContext {
   uint64_t rotation_count{0};
   // Only the first batch can omit a file observed empty at the start.
   bool skip_empty_current{false};
+  std::shared_ptr<json_reader::PinnedFile> first_batch_file;
   bool is_session_end{false};
   bool is_batch_end{false};
 };
@@ -94,6 +95,10 @@ class AuditLogReader {
   // Requests a reload of the log file list
   void reset() noexcept;
 
+  // Requests a reload of the log file list before the current log is renamed
+  // on rotation
+  void reset_before_rotation() noexcept;
+
   // Requests a reload of the log file list after the current log was rotated
   void reset_after_rotation() noexcept;
 
@@ -120,11 +125,13 @@ class AuditLogReader {
   std::atomic<uint64_t> m_requested_files_version{0};
   // Version of the log files in m_timestamp_to_file_map
   std::atomic<uint64_t> m_loaded_files_version{0};
-  // Incremented when the current log is rotated
+  // Incremented before the current log is renamed on rotation and after the
+  // new current log is opened, odd while a rotation is in progress
   std::atomic<uint64_t> m_rotation_count{0};
   // Rotation count of the log files in m_timestamp_to_file_map
   uint64_t m_loaded_rotation_count{0};
   bool m_current_log_empty{false};
+  std::shared_ptr<json_reader::PinnedFile> m_current_handle;
   std::atomic<bool> m_current_log_has_timestamp{false};
 };
 

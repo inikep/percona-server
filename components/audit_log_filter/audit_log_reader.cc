@@ -36,7 +36,7 @@
 #include <functional>
 #include <string>
 #include <unordered_set>
-#include <vector>
+#include "components/audit_log_filter/json_reader/file_reader.h"
 #include "components/audit_log_filter/log_writer/base.h"
 
 namespace {
@@ -147,10 +147,11 @@ std::shared_ptr<FileInfo> make_file_info(const std::string &name,
 
 std::shared_ptr<FileInfo> read_file_info(
     const std::string &name, bool is_current [[maybe_unused]],
-    json_reader::AuditJsonReadStream &stream) {
+    json_reader::AuditJsonReadStream &stream,
+    std::shared_ptr<json_reader::PinnedFile> pinned = {}) {
   auto info = make_file_info(name, is_current);
   if (!info) return nullptr;
-  if (!stream.open(info.get())) return nullptr;
+  if (!stream.open(info.get(), std::move(pinned))) return nullptr;
   auto close_stream = create_scope_guard([&] { stream.close(); });
   rapidjson::Reader parser;
   AuditJsonFirstTimestampHandler handler;
@@ -191,6 +192,11 @@ void AuditLogReader::set_files_to_read_list(
 
 void AuditLogReader::reset() noexcept { ++m_requested_files_version; }
 
+void AuditLogReader::reset_before_rotation() noexcept {
+  ++m_rotation_count;
+  reset();
+}
+
 void AuditLogReader::reset_after_rotation() noexcept {
   ++m_rotation_count;
   reset();
@@ -201,63 +207,73 @@ bool AuditLogReader::init() noexcept {
       SysVars::get_format_type() != AuditLogFormatType::Jsonl)
     return true;
   std::unique_lock lock(m_reader_mutex);
-
+  auto writer_lock = m_writer.lock_file_snapshot();
   const uint64_t requested_files_version = m_requested_files_version;
   const bool reload = requested_files_version != m_loaded_files_version;
   const uint64_t rotation_count = m_rotation_count;
+  if (rotation_count % 2 != 0) return false;
   if (!reload && m_current_log_has_timestamp) return true;
-  const auto current_log = m_writer.get_current_log();
+  const auto current_log = m_writer.get_current_log(writer_lock);
   const auto &current_name = current_log.name;
-  if (!reload && current_log.empty && m_current_log_empty) return true;
-  m_current_log_empty = current_log.empty;
+  if (!reload && current_log.empty && m_current_log_empty && m_current_handle)
+    return true;
 
   const auto &dir = SysVars::get_file_dir();
+  std::error_code ec;
+  std::unordered_set<std::string> names;
+  if (reload) {
+    DBUG_EXECUTE_IF("audit_log_filter_fail_directory_scan", { return false; });
+    std::filesystem::directory_iterator it{dir, ec};
+    for (; !ec && it != std::filesystem::directory_iterator{};
+         it.increment(ec)) {
+      if (it->is_regular_file(ec)) names.insert(it->path().filename().string());
+      if (ec == std::errc::no_such_file_or_directory) ec.clear();
+      if (ec) return false;
+    }
+    if (ec) return false;
+  }
+  // Take an independent read handle to this generation before the writer
+  // can rename it. No archive parsing or key derivation needs the writer lock.
+  const auto current_path = std::filesystem::path{dir} / current_name;
+  std::shared_ptr<json_reader::PinnedFile> pinned;
+  if (!current_name.empty() &&
+      (reload ? names.contains(current_name)
+              : std::filesystem::is_regular_file(current_path, ec))) {
+    pinned = std::make_shared<json_reader::PinnedFile>(current_path.string());
+    if (pinned->fd < 0) return false;
+  }
+  writer_lock.unlock();
   json_reader::AuditJsonReadStream stream;
   if (!stream.init()) return false;
-  std::error_code ec;
-
-  // A completed scan can precede the first write to the current file.
-  // Probe only that path until its timestamp becomes available.
   if (!reload) {
     DBUG_EXECUTE_IF("audit_log_filter_fail_current_probe", { return false; });
-    if (!current_name.empty() &&
-        std::filesystem::is_regular_file(
-            std::filesystem::path{dir} / current_name, ec)) {
-      auto info = read_file_info(current_name, true, stream);
-      if (info && !info->first_timestamp.empty()) {
-        m_timestamp_to_file_map[LogFileTimestamp(current_name)] =
-            std::move(info);
-        m_current_log_has_timestamp = true;
-      }
+    if (pinned) {
+      auto info = current_log.empty
+                      ? make_file_info(current_name, true)
+                      : read_file_info(current_name, true, stream, pinned);
+      if (!info) return false;
+      m_current_log_has_timestamp = !info->first_timestamp.empty();
+      m_timestamp_to_file_map[LogFileTimestamp(current_name)] = std::move(info);
+      m_current_handle = std::move(pinned);
+      m_current_log_empty = current_log.empty;
     }
     return true;
   }
-
-  DBUG_EXECUTE_IF("audit_log_filter_fail_directory_scan", { return false; });
+  DBUG_EXECUTE_IF("audit_log_filter_rotate_during_reader_init", {
+    get_audit_log_filter_instance()->on_audit_log_rotate_requested();
+  });
+  DBUG_EXECUTE_IF("audit_log_filter_reset_during_reader_init", { reset(); });
+  std::erase_if(m_archives, [&](const auto &entry) {
+    return !names.contains(entry.first);
+  });
+  decltype(m_timestamp_to_file_map) files;
+  const bool syslog =
+      SysVars::get_handler_type() == AuditLogHandlerType::Syslog;
+  bool current_ready = syslog;
   auto stem = std::filesystem::path{SysVars::get_file_name()};
   while (stem.has_extension()) stem.replace_extension();
-  std::unordered_set<std::string> names;
-  std::filesystem::directory_iterator it{dir, ec};
-  for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
-    const auto name = it->path().filename().string();
+  for (const auto &name : names) {
     if (name.find(stem) == std::string::npos) continue;
-    if (it->is_regular_file(ec)) names.insert(name);
-    if (ec) return false;
-  }
-    if (ec) return false;
-    DBUG_EXECUTE_IF("audit_log_filter_rotate_during_reader_init", {
-      DBUG_SET("-d,audit_log_filter_rotate_during_reader_init");
-      get_audit_log_filter_instance()->on_audit_log_rotate_requested();
-    });
-    DBUG_EXECUTE_IF("audit_log_filter_reset_during_reader_init", { reset(); });
-    std::erase_if(m_archives, [&](const auto &entry) {
-      return !names.contains(entry.first);
-    });
-
-    decltype(m_timestamp_to_file_map) files;
-    bool current_ready =
-        SysVars::get_handler_type() == AuditLogHandlerType::Syslog;
-    for (const auto &name : names) {
     const bool current = is_current_log_name(name);
     if (!current && !log_writer::FileName::from_path(name).is_rotated())
       continue;
@@ -265,11 +281,12 @@ bool AuditLogReader::init() noexcept {
     if (current) {
       info = current_log.empty && name == current_name
                  ? make_file_info(name, true)
-                 : read_file_info(name, true, stream);
+                 : read_file_info(name, true, stream,
+                                  name == current_name ? pinned : nullptr);
       if (!info) continue;
       current_ready |= !info->first_timestamp.empty();
     } else {
-      const auto cached = m_archives.find(name);
+      auto cached = m_archives.find(name);
       if (cached != m_archives.end()) {
         info = cached->second;
       } else {
@@ -280,13 +297,14 @@ bool AuditLogReader::init() noexcept {
       if (info->first_timestamp.empty()) continue;
     }
     files.emplace(LogFileTimestamp(name), std::move(info));
-    }
-
-    m_timestamp_to_file_map.swap(files);
-    m_current_log_has_timestamp = current_ready;
-    m_loaded_files_version = requested_files_version;
-    m_loaded_rotation_count = rotation_count;
-    return true;
+  }
+  m_timestamp_to_file_map.swap(files);
+  m_current_handle = std::move(pinned);
+  m_current_log_empty = current_log.empty;
+  m_current_log_has_timestamp = current_ready;
+  m_loaded_files_version = requested_files_version;
+  m_loaded_rotation_count = rotation_count;
+  return true;
 }
 
 bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
@@ -294,6 +312,7 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
 
   const bool skip_empty =
       std::exchange(reader_context->skip_empty_current, false);
+  auto pinned = std::move(reader_context->first_batch_file);
   reader_context->is_batch_end = false;
   reader_context->audit_json_handler->iterative_parse_init();
 
@@ -305,14 +324,6 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
         return true;
       }
 
-      // A rotation since the file list was read moved the records of the
-      // current log to a file which is not in the list, and the file under
-      // the current log name has only later records
-      if (reader_context->rotation_count != m_rotation_count &&
-          is_current_log_name(reader_context->files_to_read.front()->name)) {
-        return false;
-      }
-
       reader_context->current_file = reader_context->files_to_read.front();
       reader_context->files_to_read.pop_front();
       if (skip_empty && reader_context->current_file->first_timestamp.empty()) {
@@ -320,8 +331,28 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
         continue;
       }
 
+      DBUG_EXECUTE_IF("audit_log_filter_rotate_before_reader_open", {
+        if (is_current_log_name(reader_context->current_file->name)) {
+          DBUG_SET("-d,audit_log_filter_rotate_before_reader_open");
+          get_audit_log_filter_instance()->on_audit_log_rotate_requested();
+        }
+      });
+
       if (!reader_context->audit_json_read_stream->open(
-              reader_context->current_file.get())) {
+              reader_context->current_file.get(),
+              is_current_log_name(reader_context->current_file->name)
+                  ? pinned
+                  : nullptr)) {
+        return false;
+      }
+
+      // A rotation since the file list was read moved the records of the
+      // current log to a file which is not in the list, and the file under
+      // the current log name has only later records. The rotation count is
+      // checked after the open: a rotation which starts later renames the
+      // opened file, which keeps the records.
+      if (!pinned && is_current_log_name(reader_context->current_file->name) &&
+          reader_context->rotation_count != m_rotation_count) {
         return false;
       }
 
@@ -399,6 +430,7 @@ AuditLogReaderContext *AuditLogReader::init_reader_session(
   reader_context->next_event_bookmark.id = reader_args->id;
   reader_context->rotation_count = m_loaded_rotation_count;
   reader_context->skip_empty_current = m_current_log_empty;
+  reader_context->first_batch_file = m_current_handle;
   set_files_to_read_list(reader_context.get());
 
   auto read_buff_size = SysVars::get_read_buffer_size(thd);
