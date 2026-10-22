@@ -41,6 +41,24 @@ TableAccessContext::~TableAccessContext() {
   thd = nullptr;
 }
 
+bool TableAccessContext::set_string(size_t field, const std::string &value) const {
+  const auto *registry = SysVars::get_comp_registry_srv();
+  my_service<SERVICE_TYPE(mysql_charset)> charset("mysql_charset", registry);
+  my_service<SERVICE_TYPE(mysql_string_factory)> strings("mysql_string_factory",
+                                                          registry);
+  my_service<SERVICE_TYPE(mysql_string_copy_converter)> converter(
+      "mysql_string_copy_converter", registry);
+  my_service<SERVICE_TYPE(field_varchar_access_v1)> fields(
+      "field_varchar_access_v1", registry);
+  HStringContainer str{strings};
+  const auto utf8 = charset->get_utf8mb4();
+  unsigned int errors = 0;
+  return str.get() != nullptr &&
+         !converter->copy_convert(str.get(), value.data(), value.size(), utf8,
+                                  utf8, &errors) &&
+         errors == 0 && !fields->set(ta_session, ta_table, field, str.get());
+}
+
 std::unique_ptr<TableAccessContext> AuditTableBase::open_table() noexcept {
   auto ta_context = std::make_unique<TableAccessContext>();
 
