@@ -314,7 +314,10 @@ void LogWriterFile::write(const std::string &record,
   // The log is rotated after a record only. The header and the footer are
   // written through do_write() while the file is being opened or closed, a
   // rotation started there would close or rotate that file again.
-  const auto file_size_limit = SysVars::get_rotate_on_size();
+  auto file_size_limit = SysVars::get_rotate_on_size();
+  DBUG_EXECUTE_IF("audit_log_filter_rotate_startup_record", {
+    if (!get_audit_log_filter_instance() && m_is_opened) file_size_limit = 1;
+  });
   bool is_size_limit_exceeded =
       file_size_limit > 0 && file_size_limit < do_get_log_size();
   DBUG_EXECUTE_IF("audit_log_filter_size_limit_exceeded",
@@ -422,8 +425,9 @@ size_t LogWriterFile::write_padding() {
   return written_size;
 }
 
-CurrentLog LogWriterFile::get_current_log() const {
-  std::lock_guard<std::mutex> write_guard{m_write_mutex};
+CurrentLog LogWriterFile::get_current_log(
+    [[maybe_unused]] const std::unique_lock<std::mutex> &lock) const {
+  assert(lock.owns_lock() && lock.mutex() == &m_write_mutex);
   return {m_file_handle.get_file_path().filename().string(),
           m_is_opened && m_is_log_empty};
 }
@@ -450,6 +454,15 @@ void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
   }
 
   std::filesystem::path current_log_path;
+
+  auto *filter = get_audit_log_filter_instance();
+  // Read sequences which open the current log from now on may open the new
+  // file
+  if (filter &&
+      !DBUG_EVALUATE_IF("audit_log_filter_skip_rotation_started_notification",
+                        true, false)) {
+    filter->on_audit_log_rotation_started();
+  }
 
   if (m_is_opened) {
     current_log_path = m_file_handle.get_file_path();
@@ -494,7 +507,10 @@ void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
     }
   }
 
-  get_audit_log_filter_instance()->on_audit_log_rotated();
+  if (filter && !DBUG_EVALUATE_IF("audit_log_filter_skip_rotated_notification",
+                                  true, false)) {
+    filter->on_audit_log_rotated();
+  }
 }
 
 void LogWriterFile::prune() noexcept {
@@ -568,7 +584,8 @@ void LogWriterFile::do_prune() noexcept {
   }
 
   if (is_file_removed) {
-    get_audit_log_filter_instance()->on_audit_log_pruned();
+    if (auto *filter = get_audit_log_filter_instance())
+      filter->on_audit_log_pruned();
   }
 }
 
