@@ -18,6 +18,8 @@
 #include "components/audit_log_filter/audit_keyring.h"
 #include "components/audit_log_filter/audit_log_filter.h"
 #include "components/audit_log_filter/audit_psi_info.h"
+#include "components/audit_log_filter/json_reader/file_reader.h"
+#include "components/audit_log_filter/log_writer/base.h"
 #include "components/audit_log_filter/log_writer/file_name.h"
 
 #include "rapidjson/document.h"
@@ -33,8 +35,6 @@
 #include <functional>
 #include <string>
 #include <unordered_set>
-#include "components/audit_log_filter/json_reader/file_reader.h"
-#include "components/audit_log_filter/log_writer/base.h"
 
 namespace {
 
@@ -323,6 +323,9 @@ bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
     if (pinned) set_current_handle(std::move(pinned), rotation_count);
     return true;
   }
+  DBUG_EXECUTE_IF("audit_log_filter_change_key_during_reload", {
+    if (!audit_keyring::set_encryption_options("reload_test_key")) return false;
+  });
   DBUG_EXECUTE_IF("audit_log_filter_rotate_during_reader_init", {
     get_audit_log_filter_instance()->on_audit_log_rotate_requested();
   });
