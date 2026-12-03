@@ -103,28 +103,6 @@ class AuditJsonFirstTimestampHandler
   bool m_array_open = false;
 };
 
-/**
-  Checks if the log file name is the name of the current log, the configured
-  file name with the optional compression and encryption suffixes.
-*/
-bool is_current_log_name(const std::string &log_name) {
-  auto name = std::filesystem::path{log_name};
-
-  if (name.extension() == ".enc") {
-    // Drop ".enc" and the encryption options timestamp before it
-    name.replace_extension();
-    name.replace_extension();
-  }
-
-  if (name.extension() == ".gz") {
-    name.replace_extension();
-  }
-
-  return name ==
-         std::filesystem::path{audit_log_filter::SysVars::get_file_name()}
-             .filename();
-}
-
 }  // namespace
 
 namespace audit_log_filter {
@@ -254,7 +232,8 @@ bool AuditLogReader::init() noexcept {
                       : read_file_info(current_name, true, stream, pinned);
       if (!info) return false;
       m_current_log_has_timestamp = !info->first_timestamp.empty();
-      m_timestamp_to_file_map[LogFileTimestamp{}] = std::move(info);
+      m_timestamp_to_file_map[{LogFileTimestamp{}, current_name}] =
+          std::move(info);
       m_current_handle = std::move(pinned);
       m_current_log_empty = current_log.empty;
     }
@@ -271,14 +250,15 @@ bool AuditLogReader::init() noexcept {
   const bool syslog =
       SysVars::get_handler_type() == AuditLogHandlerType::Syslog;
   bool current_ready = syslog;
-  auto stem = std::filesystem::path{SysVars::get_file_name()};
-  while (stem.has_extension()) stem.replace_extension();
+  const auto &configured = SysVars::get_file_name();
   for (const auto &name : names) {
-    if (name.find(stem) == std::string::npos) continue;
     const bool current =
-        (syslog ? is_current_log_name(name) : name == current_name);
-    if (!current && !log_writer::FileName::from_path(name).is_rotated())
-      continue;
+        syslog ? log_writer::FileName::is_unrotated_name(name, configured)
+               : name == current_name;
+    auto rotation =
+        current ? std::optional{LogFileTimestamp{}}
+                : log_writer::FileName::archive_rotation(name, configured);
+    if (!rotation) continue;
     std::shared_ptr<FileInfo> info;
     if (current) {
       info = current_log.empty && name == current_name
@@ -298,8 +278,7 @@ bool AuditLogReader::init() noexcept {
       }
       if (info->first_timestamp.empty()) continue;
     }
-    files.emplace(current ? LogFileTimestamp{} : LogFileTimestamp(name),
-                  std::move(info));
+    files.emplace(std::make_pair(*rotation, name), std::move(info));
   }
   m_timestamp_to_file_map.swap(files);
   m_current_handle = std::move(pinned);

@@ -118,7 +118,8 @@ class AuditLogReader {
 
  private:
   const log_writer::LogWriterBase &m_writer;
-  std::map<LogFileTimestamp, std::shared_ptr<FileInfo>> m_timestamp_to_file_map;
+  std::map<std::pair<LogFileTimestamp, std::string>, std::shared_ptr<FileInfo>>
+      m_timestamp_to_file_map;
   // Immutable archives stay cached even if a concurrent rotation invalidates
   // the directory snapshot. Empty archives need no further timestamp probes.
   std::unordered_map<std::string, std::shared_ptr<FileInfo>> m_archives;

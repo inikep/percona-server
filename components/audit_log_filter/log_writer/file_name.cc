@@ -19,51 +19,40 @@
 
 namespace audit_log_filter::log_writer {
 
-FileName FileName::from_path(std::filesystem::path filename) noexcept {
-  bool is_compressed{false};
-  bool is_encrypted{false};
-  std::string key_id_str;
+namespace {
+bool matches_extensions(std::string_view tail, std::string_view configured) {
+  if (!tail.starts_with(configured)) return false;
+  tail.remove_prefix(configured.size());
+  if (tail.starts_with(".gz")) tail.remove_prefix(3);
+  if (tail.empty()) return true;
+  static const std::regex key(R"(\.\d{8}T\d{6}-\d+\.enc)");
+  return std::regex_match(tail.begin(), tail.end(), key);
+}
+}  // namespace
 
-  if (filename.has_extension() && filename.extension().compare(".enc") == 0) {
-    is_encrypted = true;
-    filename.replace_extension();
-    key_id_str = filename.extension().string();
-    filename.replace_extension();
-  }
-
-  if (filename.has_extension() && filename.extension().compare(".gz") == 0) {
-    is_compressed = true;
-    filename.replace_extension();
-  }
-
-  LogFileTimestamp timestamp;
-  try {
-    timestamp = LogFileTimestamp(filename);
-  } catch (...) {
-  }
-
-  while (filename.has_extension()) {
-    filename.replace_extension();
-  }
-
-  return FileName{is_compressed, is_encrypted, filename.string(),
-                  std::move(key_id_str), std::move(timestamp)};
+bool FileName::is_unrotated_name(std::string_view name,
+                                 std::string_view configured) {
+  return matches_extensions(name, configured);
 }
 
-bool FileName::is_compressed() const noexcept { return m_is_compressed; }
-
-bool FileName::is_encrypted() const noexcept { return m_is_encrypted; }
-
-bool FileName::is_rotated() const noexcept {
-  return m_rotation_time.timestamp.has_value();
-}
-
-const std::string &FileName::get_base_name() const noexcept {
-  return m_base_name;
-}
-
-const LogFileTimestamp &FileName::get_rotation_time() const noexcept {
-  return m_rotation_time;
+std::optional<LogFileTimestamp> FileName::archive_rotation(
+    std::string_view name, std::string_view configured) {
+  const auto dot = configured.find('.');
+  const auto stem = configured.substr(0, dot);
+  if (!name.starts_with(stem)) return {};
+  name.remove_prefix(stem.size());
+  if (!name.starts_with('.')) return {};
+  name.remove_prefix(1);
+  const auto end = name.find('.');
+  const auto field = name.substr(0, end);
+  static const std::regex rotation(R"(\d{8}T\d{6}(-\d+)?)");
+  if (!std::regex_match(field.begin(), field.end(), rotation) ||
+      !matches_extensions(name.substr(field.size()),
+                          configured.substr(stem.size())))
+    return {};
+  LogFileTimestamp result{"log." + std::string(field)};
+  if (!result.timestamp) return {};
+  return result;
 }
 
 }  // namespace audit_log_filter::log_writer
