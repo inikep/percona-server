@@ -744,9 +744,20 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
         if (is_regular_file(entry) &&
             entry.path().filename().string().find(base_file_name) !=
                 std::string::npos) {
-          auto parsed_file_name = FileName::from_path(entry.path().filename());
+          // A rotation time with a sequence number before .enc looks like
+          // a key ID, the data tells if the file is encrypted. A file that
+          // cannot be read may be encrypted, it is not removed for a name
+          // that may be a key ID.
+          auto parsed_file_name = FileName::from_path(
+              entry.path().filename(), file_name,
+              FileName::has_encryption_header(entry.path()).value_or(true));
 
-          if (parsed_file_name.is_rotated()) {
+          // Only a log named after file_name is certainly written by the
+          // component. A rotated log with other extensions may be one
+          // written under another audit_log_filter.file or a copy of a
+          // log, the name does not tell. Such a file is not removed.
+          if (parsed_file_name.is_rotated() &&
+              parsed_file_name.is_named_after_log_file()) {
             auto timestamp =
                 parsed_file_name.get_rotation_time().timestamp.value();
             uintmax_t fsize = 0;
