@@ -1,0 +1,31 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source include/have_component_keyring_file.inc
+--source suite/component_keyring_file/inc/setup_component.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+CREATE TABLE t1 (i INT);
+SELECT audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}');
+SELECT audit_log_filter_set_user('%','ins');
+--source clean_all_audit_logs.inc
+SET GLOBAL DEBUG='+d,audit_log_filter_debug_timestamp';
+INSERT INTO t1 VALUES (1);
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SELECT audit_log_encryption_password_set('review_password');
+INSERT INTO t1 VALUES (2);
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+--let $archive = `SELECT audit_log_rotate()`
+# The first key already owns the unsuffixed rotation at this second.
+--let ARCHIVE_AFTER_KEY_CHANGE = $archive
+--perl
+die "Expected next archive sequence, got $ENV{ARCHIVE_AFTER_KEY_CHANGE}"
+  unless $ENV{ARCHIVE_AFTER_KEY_CHANGE} =~ /[.]20220809T100100-1[.]log[.].*[.]enc$/;
+EOF
+INSERT INTO t1 VALUES (3);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS returned_queries;
+SELECT audit_log_read('null');
+SET GLOBAL DEBUG='-d,audit_log_filter_debug_timestamp';
+DROP TABLE t1;
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc
+--source suite/component_keyring_file/inc/teardown_component.inc
