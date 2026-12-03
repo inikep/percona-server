@@ -376,7 +376,12 @@ size_t LogWriterFile::write_padding() {
   }
 
   // Padding is only needed for logs encrypted with certain block ciphers.
-  if (SysVars::get_encryption_type() != AuditLogEncryptionType::Aes) {
+  // Without a keyring the log is not encrypted, whatever
+  // audit_log_filter.encryption is set to. Padding written to such a log
+  // follows its footer, which is then not found when the file is opened
+  // again.
+  if (!SysVars::get_log_encryption_enabled() ||
+      SysVars::get_encryption_type() != AuditLogEncryptionType::Aes) {
     return written_size;
   }
 
