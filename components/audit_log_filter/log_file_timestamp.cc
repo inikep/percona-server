@@ -51,6 +51,7 @@ LogFileTimestamp::LogFileTimestamp(const std::filesystem::path &path) {
   tm.tm_sec = std::stoi(match[6]);
   tm.tm_isdst = -1;
 
+  label = filename.substr(match.position(1), 15);
   timestamp = std::chrono::system_clock::from_time_t(std::mktime(&tm));
   seq = match[8].length() != 0 ? std::stoul(match[8]) : 0;
 }

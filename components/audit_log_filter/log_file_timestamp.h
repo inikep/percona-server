@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <optional>
+#include <string>
 
 namespace audit_log_filter {
 
@@ -39,6 +40,8 @@ struct LogFileTimestamp {
                         const LogFileTimestamp &rhs) noexcept;
 
   std::optional<std::chrono::system_clock::time_point> timestamp;
+  // Local calendar field exactly as written, independent of DST resolution.
+  std::string label;
   std::size_t seq = 0;
 };
 
