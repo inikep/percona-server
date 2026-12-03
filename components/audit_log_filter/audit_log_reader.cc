@@ -37,6 +37,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 
 namespace {
@@ -109,7 +110,7 @@ namespace audit_log_filter {
 
 namespace {
 std::shared_ptr<FileInfo> make_file_info(const std::string &name,
-                                         bool is_current [[maybe_unused]]) {
+                                         bool is_current) {
   const bool encrypted = name.find(".enc") != std::string::npos;
   const auto options_id = audit_keyring::get_options_id_for_file_name(name);
   if (encrypted && options_id.empty()) return nullptr;
@@ -125,12 +126,11 @@ std::shared_ptr<FileInfo> make_file_info(const std::string &name,
 }
 
 std::shared_ptr<FileInfo> read_file_info(
-    const std::string &name, bool is_current,
+    const std::string &name, bool current,
     json_reader::AuditJsonReadStream &stream,
     std::shared_ptr<json_reader::PinnedFile> pinned = {}) {
-  auto info = make_file_info(name, is_current);
-  if (!info) return nullptr;
-  if (!stream.open(info.get(), std::move(pinned))) return nullptr;
+  auto info = make_file_info(name, current);
+  if (!info || !stream.open(info.get(), std::move(pinned))) return nullptr;
   auto close_stream = create_scope_guard([&] { stream.close(); });
   rapidjson::Reader parser;
   AuditJsonFirstTimestampHandler handler;
@@ -140,7 +140,77 @@ std::shared_ptr<FileInfo> read_file_info(
   return info;
 }
 
+// Only completely parsed top-level records can have been returned to a reader.
+class LastBookmarkHandler
+    : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>,
+                                          LastBookmarkHandler> {
+ public:
+  bool StartObject() {
+    if (++depth == 1) {
+      event = {};
+      has_id = false;
+    }
+    return true;
+  }
+  bool EndObject(rapidjson::SizeType) {
+    if (depth-- == 1 && has_id && !event.timestamp.empty() &&
+        std::tie(event.timestamp, event.id) >
+            std::tie(latest.timestamp, latest.id))
+      latest = event;
+    return true;
+  }
+  bool Key(const char *s, rapidjson::SizeType len, bool) {
+    const std::string_view key(s, len);
+    id_key = depth == 1 && key == "id";
+    ts_key = depth == 1 && key == "timestamp";
+    return true;
+  }
+  bool String(const char *s, rapidjson::SizeType len, bool) {
+    if (ts_key) event.timestamp.assign(s, len);
+    return true;
+  }
+  bool Uint(unsigned id) { return Uint64(id); }
+  bool Uint64(uint64_t id) {
+    if (id_key) {
+      event.id = id;
+      has_id = true;
+    }
+    return true;
+  }
+  LogBookmark latest{};
+
+ private:
+  int depth{0};
+  bool ts_key{false}, id_key{false}, has_id{false};
+  LogBookmark event{};
+};
 }  // namespace
+
+std::optional<LogBookmark> AuditLogReader::recent_bookmark() {
+  const auto now = std::chrono::floor<std::chrono::seconds>(
+      std::chrono::system_clock::now());
+  LogBookmark latest{};
+  json_reader::AuditJsonReadStream stream;
+  for (const auto &entry :
+       std::filesystem::directory_iterator(SysVars::get_file_dir())) {
+    const auto name = entry.path().filename().string();
+    auto rotation =
+        log_writer::FileName::archive_rotation(name, SysVars::get_file_name());
+    if (!rotation || *rotation->timestamp < now || !entry.is_regular_file())
+      continue;
+    auto info = make_file_info(name, false);
+    if (!info || !stream.init() || !stream.open(info.get())) continue;
+    auto close_stream = create_scope_guard([&] { stream.close(); });
+    LastBookmarkHandler file;
+    rapidjson::Reader parser;
+    parser.Parse(stream, file);
+    if (std::tie(file.latest.timestamp, file.latest.id) >
+        std::tie(latest.timestamp, latest.id))
+      latest = std::move(file.latest);
+  }
+  if (latest.timestamp.empty()) return std::nullopt;
+  return latest;
+}
 
 void AuditLogReader::set_files_to_read_list(
     AuditLogReaderContext *const reader_context) noexcept {

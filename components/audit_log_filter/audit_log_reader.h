@@ -26,6 +26,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -105,6 +106,8 @@ class AuditLogReader {
   void reset_after_rotation() noexcept;
 
   bool init() noexcept;
+  // Recover the highest retained bookmark that could overlap the new writer.
+  static std::optional<LogBookmark> recent_bookmark();
 
   bool read(AuditLogReaderContext *reader_context) noexcept;
 
