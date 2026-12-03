@@ -73,17 +73,19 @@ struct AuditLogReaderContext {
 
 struct FileInfo {
   FileInfo(std::string name_, std::string encryption_options_id_,
-           bool is_compressed_, bool is_encrypted_)
+           bool is_compressed_, bool is_encrypted_, bool is_current_)
       : name{std::move(name_)},
         encryption_options_id{std::move(encryption_options_id_)},
         is_compressed{is_compressed_},
         is_encrypted{is_encrypted_},
+        is_current{is_current_},
         encryption_options{nullptr} {}
   std::string name;
   std::string first_timestamp;
   std::string encryption_options_id;
   bool is_compressed;
   bool is_encrypted;
+  bool is_current;
   std::unique_ptr<encryption::EncryptionOptions> encryption_options;
 };
 

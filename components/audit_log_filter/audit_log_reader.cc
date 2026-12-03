@@ -19,6 +19,8 @@
 #include "components/audit_log_filter/audit_keyring.h"
 #include "components/audit_log_filter/audit_log_filter.h"
 #include "components/audit_log_filter/audit_psi_info.h"
+#include "components/audit_log_filter/json_reader/file_reader.h"
+#include "components/audit_log_filter/log_writer/base.h"
 #include "components/audit_log_filter/log_writer/file_name.h"
 
 #include "rapidjson/document.h"
@@ -36,8 +38,6 @@
 #include <functional>
 #include <string>
 #include <unordered_set>
-#include "components/audit_log_filter/json_reader/file_reader.h"
-#include "components/audit_log_filter/log_writer/base.h"
 
 namespace {
 
@@ -135,8 +135,9 @@ std::shared_ptr<FileInfo> make_file_info(const std::string &name,
   const bool encrypted = name.find(".enc") != std::string::npos;
   const auto options_id = audit_keyring::get_options_id_for_file_name(name);
   if (encrypted && options_id.empty()) return nullptr;
-  auto info = std::make_shared<FileInfo>(
-      name, options_id, name.find(".gz") != std::string::npos, encrypted);
+  auto info = std::make_shared<FileInfo>(name, options_id,
+                                         name.find(".gz") != std::string::npos,
+                                         encrypted, is_current);
   if (encrypted) {
     info->encryption_options =
         audit_keyring::get_encryption_options(options_id);
@@ -146,7 +147,7 @@ std::shared_ptr<FileInfo> make_file_info(const std::string &name,
 }
 
 std::shared_ptr<FileInfo> read_file_info(
-    const std::string &name, bool is_current [[maybe_unused]],
+    const std::string &name, bool is_current,
     json_reader::AuditJsonReadStream &stream,
     std::shared_ptr<json_reader::PinnedFile> pinned = {}) {
   auto info = make_file_info(name, is_current);
@@ -253,7 +254,7 @@ bool AuditLogReader::init() noexcept {
                       : read_file_info(current_name, true, stream, pinned);
       if (!info) return false;
       m_current_log_has_timestamp = !info->first_timestamp.empty();
-      m_timestamp_to_file_map[LogFileTimestamp(current_name)] = std::move(info);
+      m_timestamp_to_file_map[LogFileTimestamp{}] = std::move(info);
       m_current_handle = std::move(pinned);
       m_current_log_empty = current_log.empty;
     }
@@ -274,7 +275,8 @@ bool AuditLogReader::init() noexcept {
   while (stem.has_extension()) stem.replace_extension();
   for (const auto &name : names) {
     if (name.find(stem) == std::string::npos) continue;
-    const bool current = is_current_log_name(name);
+    const bool current =
+        (syslog ? is_current_log_name(name) : name == current_name);
     if (!current && !log_writer::FileName::from_path(name).is_rotated())
       continue;
     std::shared_ptr<FileInfo> info;
@@ -296,7 +298,8 @@ bool AuditLogReader::init() noexcept {
       }
       if (info->first_timestamp.empty()) continue;
     }
-    files.emplace(LogFileTimestamp(name), std::move(info));
+    files.emplace(current ? LogFileTimestamp{} : LogFileTimestamp(name),
+                  std::move(info));
   }
   m_timestamp_to_file_map.swap(files);
   m_current_handle = std::move(pinned);
@@ -332,7 +335,7 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
       }
 
       DBUG_EXECUTE_IF("audit_log_filter_rotate_before_reader_open", {
-        if (is_current_log_name(reader_context->current_file->name)) {
+        if (reader_context->current_file->is_current) {
           DBUG_SET("-d,audit_log_filter_rotate_before_reader_open");
           get_audit_log_filter_instance()->on_audit_log_rotate_requested();
         }
@@ -340,9 +343,7 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
 
       if (!reader_context->audit_json_read_stream->open(
               reader_context->current_file.get(),
-              is_current_log_name(reader_context->current_file->name)
-                  ? pinned
-                  : nullptr)) {
+              reader_context->current_file->is_current ? pinned : nullptr)) {
         return false;
       }
 
@@ -351,7 +352,7 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
       // the current log name has only later records. The rotation count is
       // checked after the open: a rotation which starts later renames the
       // opened file, which keeps the records.
-      if (!pinned && is_current_log_name(reader_context->current_file->name) &&
+      if (!pinned && reader_context->current_file->is_current &&
           reader_context->rotation_count != m_rotation_count) {
         return false;
       }
