@@ -135,7 +135,7 @@ LogWriter<AuditLogHandlerType::File>::~LogWriter() {
     return;
   }
   auto rotation_result = std::make_unique<log_writer::FileRotationResult>();
-  FileHandle::rotate(current_log_path, rotation_result.get());
+  m_file_handle.rotate(current_log_path, rotation_result.get());
 
   if (rotation_result->error_code != 0) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
@@ -163,7 +163,7 @@ bool LogWriterFile::open() noexcept {
     return false;
   }
   auto rotation_result = std::make_unique<log_writer::FileRotationResult>();
-  FileHandle::rotate(current_log_path, rotation_result.get());
+  m_file_handle.rotate(current_log_path, rotation_result.get());
 
   if (rotation_result->error_code != 0) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
@@ -475,7 +475,7 @@ void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
   }
 
   if (!current_log_path.empty()) {
-    FileHandle::rotate(current_log_path, result);
+    m_file_handle.rotate(current_log_path, result);
 
     if (result->error_code != 0) {
       LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
@@ -540,7 +540,7 @@ void LogWriterFile::do_prune() noexcept {
     }
 
     auto comparator = [](const PruneFileInfo &a, const PruneFileInfo &b) {
-      return a.age < b.age;
+      return b.rotation < a.rotation;
     };
 
     std::priority_queue<PruneFileInfo, PruneFilesList, decltype(comparator)>
@@ -552,7 +552,7 @@ void LogWriterFile::do_prune() noexcept {
       if ((is_file_removed &&
            DBUG_EVALUATE_IF("audit_log_filter_fail_next_prune_remove", true,
                             false)) ||
-          !FileHandle::remove_file(entry.path)) {
+          !m_file_handle.remove_file(entry)) {
         break;
       }
 
@@ -571,7 +571,7 @@ void LogWriterFile::do_prune() noexcept {
 
     for (const auto &entry : log_file_list) {
       if (entry.age > std::chrono::seconds(prune_seconds) &&
-          FileHandle::remove_file(entry.path)) {
+          m_file_handle.remove_file(entry)) {
         is_file_removed = true;
       }
     }
