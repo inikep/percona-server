@@ -47,7 +47,7 @@ FileReaderDecrypting::~FileReaderDecrypting() {
   }
 }
 
-bool FileReaderDecrypting::init() noexcept {
+bool FileReaderDecrypting::init() noexcept try {
   if (m_cipher == nullptr) {
     LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
                     "EVP_aes_256_cbc init failed");
@@ -71,6 +71,8 @@ bool FileReaderDecrypting::init() noexcept {
   }
 
   return FileReaderDecoratorBase::init();
+} catch (const std::bad_alloc &) {
+  return false;
 }
 
 bool FileReaderDecrypting::open(FileInfo *file_info) noexcept {

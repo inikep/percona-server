@@ -101,13 +101,13 @@ LogWriter<AuditLogHandlerType::File>::~LogWriter() {
                     SysVars::get_file_dir().c_str());
     return;
   }
-  auto rotation_result = std::make_unique<log_writer::FileRotationResult>();
-  m_file_handle.rotate(current_log_path, rotation_result.get());
+  FileRotationResult rotation_result{};
+  m_file_handle.rotate(current_log_path, &rotation_result);
 
-  if (rotation_result->error_code != 0) {
+  if (rotation_result.error_code != 0) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
-                    rotation_result->error_code,
-                    rotation_result->status_string.c_str());
+                    rotation_result.error_code,
+                    rotation_result.status_string.c_str());
   }
 }
 
@@ -129,13 +129,13 @@ bool LogWriterFile::open() noexcept {
                     SysVars::get_file_dir().c_str());
     return false;
   }
-  auto rotation_result = std::make_unique<log_writer::FileRotationResult>();
-  m_file_handle.rotate(current_log_path, rotation_result.get());
+  FileRotationResult rotation_result{};
+  m_file_handle.rotate(current_log_path, &rotation_result);
 
-  if (rotation_result->error_code != 0) {
+  if (rotation_result.error_code != 0) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
-                    rotation_result->error_code,
-                    rotation_result->status_string.c_str());
+                    rotation_result.error_code,
+                    rotation_result.status_string.c_str());
     return false;
   }
 
@@ -365,8 +365,18 @@ void LogWriterFile::rotate(FileRotationResult *result) noexcept {
 }
 
 void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
+  FileRotationResult local_result{};
+  if (result == nullptr) result = &local_result;
+  std::filesystem::path current_log_path;
+  try {
+    current_log_path = m_file_handle.get_file_path();
+  } catch (const std::bad_alloc &) {
+    result->error_code = ENOMEM;
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE, ENOMEM,
+                    "Out of memory");
+    return;
+  }
   m_is_rotating = true;
-  const auto current_log_path = m_file_handle.get_file_path();
 
   auto *filter = get_audit_log_filter_instance();
   // Read sequences which open the current log from now on may open the new
@@ -378,12 +388,6 @@ void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
   }
 
   do_close_file();
-
-  std::unique_ptr<FileRotationResult> local_result;
-  if (result == nullptr) {
-    local_result = std::make_unique<FileRotationResult>();
-    result = local_result.get();
-  }
 
   m_file_handle.rotate(current_log_path, result);
 
@@ -406,7 +410,7 @@ void LogWriterFile::prune() noexcept {
   do_prune();
 }
 
-void LogWriterFile::do_prune() noexcept {
+void LogWriterFile::do_prune() noexcept try {
   const auto log_max_size = SysVars::get_log_max_size();
   const auto prune_seconds = SysVars::get_log_prune_seconds();
   bool is_file_removed = false;
@@ -431,8 +435,10 @@ void LogWriterFile::do_prune() noexcept {
       return b.rotation < a.rotation;
     };
 
+    DBUG_EXECUTE_IF("audit_log_filter_prune_alloc_failure",
+                    { throw std::bad_alloc(); });
     std::priority_queue<PruneFileInfo, PruneFilesList, decltype(comparator)>
-        file_queue{comparator, log_file_list};
+        file_queue{comparator, std::move(log_file_list)};
 
     while (current_logs_size > log_max_size && !file_queue.empty()) {
       const auto &entry = file_queue.top();
@@ -475,6 +481,8 @@ void LogWriterFile::do_prune() noexcept {
     if (auto *filter = get_audit_log_filter_instance())
       filter->on_audit_log_pruned();
   }
+} catch (...) {
+  LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, "Could not prune audit logs");
 }
 
 }  // namespace audit_log_filter::log_writer

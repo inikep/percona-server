@@ -97,7 +97,7 @@ class FileHandle {
    *
    * @return Current log file path
    */
-  [[nodiscard]] std::filesystem::path get_file_path() const noexcept;
+  [[nodiscard]] std::filesystem::path get_file_path() const;
 
   /**
    * @brief Flush data to a log file.

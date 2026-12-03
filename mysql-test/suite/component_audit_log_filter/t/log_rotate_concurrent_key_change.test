@@ -1,0 +1,35 @@
+--source include/have_component_audit_log.inc
+--source include/have_component_keyring_file.inc
+--source suite/component_keyring_file/inc/setup_component.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+delimiter |;
+CREATE PROCEDURE rotate_batch()
+BEGIN
+  DECLARE n INT DEFAULT 0;
+  WHILE n < 32 DO
+    IF audit_log_rotate() NOT REGEXP '[0-9]{8}T[0-9]{6}' THEN
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid archive name';
+    END IF;
+    SET n = n + 1;
+  END WHILE;
+END|
+delimiter ;|
+connect (rotator,localhost,root,,);
+send CALL rotate_batch();
+connection default;
+SELECT audit_log_encryption_password_set('rotate_key_one');
+SELECT audit_log_encryption_password_set('rotate_key_two');
+connection rotator;
+reap;
+disconnect rotator;
+connection default;
+DROP PROCEDURE rotate_batch;
+--enable_result_log
+--enable_query_log
+--echo Concurrent rotations and key changes completed
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc
+--source suite/component_keyring_file/inc/teardown_component.inc

@@ -117,7 +117,7 @@ class AuditLogReader {
   void close_reader_session(AuditLogReaderContext *reader_context) noexcept;
 
  private:
-  void set_files_to_read_list(AuditLogReaderContext *reader_context) noexcept;
+  void set_files_to_read_list(AuditLogReaderContext *reader_context);
 
  private:
   const log_writer::LogWriterBase &m_writer;

@@ -213,7 +213,7 @@ std::optional<LogBookmark> AuditLogReader::recent_bookmark() {
 }
 
 void AuditLogReader::set_files_to_read_list(
-    AuditLogReaderContext *const reader_context) noexcept {
+    AuditLogReaderContext *const reader_context) {
   if (reader_context == nullptr) {
     return;
   }
@@ -251,7 +251,9 @@ void AuditLogReader::reset_after_rotation() noexcept {
   reset();
 }
 
-bool AuditLogReader::init() noexcept {
+bool AuditLogReader::init() noexcept try {
+  DBUG_EXECUTE_IF("audit_log_filter_reader_alloc_failure",
+                  { throw std::bad_alloc(); });
   if (SysVars::get_format_type() != AuditLogFormatType::Json &&
       SysVars::get_format_type() != AuditLogFormatType::Jsonl)
     return true;
@@ -357,6 +359,8 @@ bool AuditLogReader::init() noexcept {
   m_loaded_files_version = requested_files_version;
   m_loaded_rotation_count = rotation_count;
   return true;
+} catch (...) {
+  return false;
 }
 
 bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
@@ -462,7 +466,7 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
 }
 
 AuditLogReaderContext *AuditLogReader::init_reader_session(
-    MYSQL_THD thd, const AuditLogReaderArgs *reader_args) noexcept {
+    MYSQL_THD thd, const AuditLogReaderArgs *reader_args) noexcept try {
   if ((m_requested_files_version != m_loaded_files_version ||
        !m_current_log_has_timestamp) &&
       !init()) {
@@ -471,10 +475,6 @@ AuditLogReaderContext *AuditLogReader::init_reader_session(
 
   std::shared_lock lock(m_reader_mutex);
   auto reader_context = std::make_unique<AuditLogReaderContext>();
-
-  if (reader_context == nullptr) {
-    return nullptr;
-  }
 
   reader_context->next_event_bookmark.timestamp = reader_args->timestamp;
   reader_context->next_event_bookmark.id = reader_args->id;
@@ -506,6 +506,8 @@ AuditLogReaderContext *AuditLogReader::init_reader_session(
   reader_context->audit_json_read_stream.swap(json_reader_stream);
 
   return reader_context.release();
+} catch (...) {
+  return nullptr;
 }
 
 void AuditLogReader::close_reader_session(AuditLogReaderContext *reader_context
