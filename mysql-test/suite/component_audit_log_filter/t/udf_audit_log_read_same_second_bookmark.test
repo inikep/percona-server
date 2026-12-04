@@ -1,0 +1,35 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+CREATE TABLE t1 (i INT);
+SELECT audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}');
+SELECT audit_log_filter_set_user('%','ins');
+--source clean_all_audit_logs.inc
+SET SESSION DEBUG='+d,audit_log_filter_bookmark_fixed_second';
+INSERT INTO t1 VALUES (1);
+SET @first=audit_log_read_bookmark();
+--let $archive = `SELECT audit_log_rotate()`
+INSERT INTO t1 VALUES (2);
+SET @second=audit_log_read_bookmark();
+SELECT @first=@second AS equal_bookmarks;
+SELECT JSON_EXTRACT(audit_log_read(@second),'$[*].table_access_data.query') AS from_second;
+SELECT audit_log_read('null');
+DROP TABLE t1;
+--source ../inc/audit_comp_uninstall.inc
+--let AUDIT_DIR = `SELECT @@datadir`
+--remove_files_wildcard $AUDIT_DIR audit_filter*
+--let BOOKMARK_TIMESTAMP = `SELECT DATE_FORMAT(FROM_UNIXTIME(1660039200),'%Y-%m-%d %H:%i:%s')`
+--perl
+my $path = "$ENV{AUDIT_DIR}/audit_filter.20991231T235959.log";
+open(my $out, '>', $path) or die $!;
+print {$out} qq([{"timestamp":"$ENV{BOOKMARK_TIMESTAMP}","id":12345}]);
+close($out) or die $!;
+EOF
+--source ../inc/audit_comp_install.inc
+if (`SELECT CAST(JSON_EXTRACT(audit_log_read_bookmark(),'$.id') AS UNSIGNED) <= 12345 OR JSON_UNQUOTE(JSON_EXTRACT(audit_log_read_bookmark(),'$.timestamp')) <> DATE_FORMAT(FROM_UNIXTIME(1660039200),'%Y-%m-%d %H:%i:%s')`) {
+  --die Startup reused a retained bookmark
+}
+--remove_file $AUDIT_DIR/audit_filter.20991231T235959.log
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

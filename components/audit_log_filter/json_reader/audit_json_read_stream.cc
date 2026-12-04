@@ -26,8 +26,10 @@ namespace audit_log_filter::json_reader {
 
 namespace {
 
-std::unique_ptr<FileReaderBase> get_file_reader(const FileInfo *file_info) {
-  std::unique_ptr<FileReaderBase> reader = std::make_unique<FileReader>();
+std::unique_ptr<FileReaderBase> get_file_reader(
+    const FileInfo *file_info, std::shared_ptr<PinnedFile> pinned) {
+  std::unique_ptr<FileReaderBase> reader =
+      std::make_unique<FileReader>(std::move(pinned));
 
   if (file_info->is_encrypted) {
     reader = std::make_unique<FileReaderDecrypting>(std::move(reader));
@@ -52,7 +54,7 @@ AuditJsonReadStream::AuditJsonReadStream()
       m_eof{false},
       m_error{false} {}
 
-bool AuditJsonReadStream::init() noexcept {
+bool AuditJsonReadStream::init() {
   assert(kStreamBufferSize >= 4);
   // One extra byte for the '\0' appended after the last chunk
   m_buffer = std::make_unique<Ch[]>(kStreamBufferSize + 1);
@@ -64,10 +66,11 @@ bool AuditJsonReadStream::init() noexcept {
   return true;
 }
 
-bool AuditJsonReadStream::open(FileInfo *file_info) noexcept {
+bool AuditJsonReadStream::open(FileInfo *file_info,
+                               std::shared_ptr<PinnedFile> pinned) {
   assert(m_buffer != nullptr);
 
-  m_file_reader = get_file_reader(file_info);
+  m_file_reader = get_file_reader(file_info, std::move(pinned));
 
   if (m_file_reader == nullptr || !m_file_reader->init() ||
       !m_file_reader->open(file_info)) {

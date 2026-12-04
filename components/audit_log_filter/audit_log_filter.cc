@@ -464,7 +464,7 @@ mysql_service_status_t audit_log_filter_init() try {
     return 1;
   }
 
-  auto log_reader = std::make_unique<AuditLogReader>();
+  auto log_reader = std::make_unique<AuditLogReader>(*log_writer);
 
   if (log_reader == nullptr) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_READER_INIT_FAILURE);
@@ -1105,7 +1105,19 @@ void AuditLogFilter::on_encryption_password_prune_requested() noexcept try {
                   "Caught exception in on_encryption_password_prune_requested");
 }
 
+void AuditLogFilter::on_audit_log_rotation_started() noexcept {
+  if (m_is_active) {
+    m_log_reader->reset_before_rotation();
+  }
+}
+
 void AuditLogFilter::on_audit_log_rotated() noexcept {
+  if (m_is_active) {
+    m_log_reader->reset_after_rotation();
+  }
+}
+
+void AuditLogFilter::on_audit_log_pruned() noexcept {
   if (m_is_active) {
     m_log_reader->reset();
   }

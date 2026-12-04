@@ -14,6 +14,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA */
 
 #include "components/audit_log_filter/log_file_timestamp.h"
+#include <charconv>
 #include <ctime>
 #include <regex>
 #include <tuple>
@@ -51,8 +52,13 @@ LogFileTimestamp::LogFileTimestamp(const std::filesystem::path &path) {
   tm.tm_sec = std::stoi(match[6]);
   tm.tm_isdst = -1;
 
+  if (match[8].matched) {
+    const char *begin = filename.data() + match.position(8);
+    if (std::from_chars(begin, begin + match.length(8), seq).ec != std::errc{})
+      return;
+  }
+  label = filename.substr(match.position(1), 15);
   timestamp = std::chrono::system_clock::from_time_t(std::mktime(&tm));
-  seq = match[8].length() != 0 ? std::stoul(match[8]) : 0;
 }
 
 bool operator<(const LogFileTimestamp &lhs,

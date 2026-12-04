@@ -26,12 +26,18 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace audit_log_filter {
+
+namespace log_writer {
+class LogWriterBase;
+}
 
 struct AuditLogReaderArgs {
   enum class Command {
@@ -53,35 +59,55 @@ struct AuditLogReaderContext {
   std::unique_ptr<json_reader::AuditJsonHandler> audit_json_handler;
   std::unique_ptr<json_reader::AuditJsonReadStream> audit_json_read_stream;
   std::unique_ptr<rapidjson::Reader> reader;
-  std::deque<FileInfo *> files_to_read;
-  FileInfo *current_file{nullptr};
+  // Shared with AuditLogReader, which may drop a file that was removed from
+  // disk while the session still refers to it
+  std::deque<std::shared_ptr<FileInfo>> files_to_read;
+  std::shared_ptr<FileInfo> current_file;
+  // Rotation count of the log file list files_to_read was taken from
+  uint64_t rotation_count{0};
+  // Only the first batch can omit a file observed empty at the start.
+  bool skip_empty_current{false};
+  std::shared_ptr<json_reader::PinnedFile> first_batch_file;
   bool is_session_end{false};
   bool is_batch_end{false};
 };
 
 struct FileInfo {
   FileInfo(std::string name_, std::string encryption_options_id_,
-           bool is_compressed_, bool is_encrypted_)
+           bool is_compressed_, bool is_encrypted_, bool is_current_)
       : name{std::move(name_)},
         encryption_options_id{std::move(encryption_options_id_)},
         is_compressed{is_compressed_},
         is_encrypted{is_encrypted_},
+        is_current{is_current_},
         encryption_options{nullptr} {}
   std::string name;
   std::string first_timestamp;
   std::string encryption_options_id;
   bool is_compressed;
   bool is_encrypted;
+  bool is_current;
   std::unique_ptr<encryption::EncryptionOptions> encryption_options;
 };
 
 class AuditLogReader {
  public:
-  AuditLogReader() = default;
+  explicit AuditLogReader(const log_writer::LogWriterBase &writer)
+      : m_writer{writer} {}
 
+  // Requests a reload of the log file list
   void reset() noexcept;
 
+  // Requests a reload of the log file list before the current log is renamed
+  // on rotation
+  void reset_before_rotation() noexcept;
+
+  // Requests a reload of the log file list after the current log was rotated
+  void reset_after_rotation() noexcept;
+
   bool init() noexcept;
+  // Recover the highest retained bookmark that could overlap the new writer.
+  static std::optional<LogBookmark> recent_bookmark();
 
   bool read(AuditLogReaderContext *reader_context) noexcept;
 
@@ -91,12 +117,28 @@ class AuditLogReader {
   void close_reader_session(AuditLogReaderContext *reader_context) noexcept;
 
  private:
-  void set_files_to_read_list(AuditLogReaderContext *reader_context) noexcept;
+  void set_files_to_read_list(AuditLogReaderContext *reader_context);
 
  private:
-  std::map<LogFileTimestamp, std::unique_ptr<FileInfo>> m_timestamp_to_file_map;
+  const log_writer::LogWriterBase &m_writer;
+  std::map<std::pair<LogFileTimestamp, std::string>, std::shared_ptr<FileInfo>>
+      m_timestamp_to_file_map;
+  // Immutable archives stay cached even if a concurrent rotation invalidates
+  // the directory snapshot. Empty archives need no further timestamp probes.
+  std::unordered_map<std::string, std::shared_ptr<FileInfo>> m_archives;
   std::shared_mutex m_reader_mutex;
-  std::atomic<bool> m_reload_requested;
+  // Incremented when log files are rotated or pruned
+  std::atomic<uint64_t> m_requested_files_version{0};
+  // Version of the log files in m_timestamp_to_file_map
+  std::atomic<uint64_t> m_loaded_files_version{0};
+  // Incremented before the current log is renamed on rotation and after the
+  // new current log is opened, odd while a rotation is in progress
+  std::atomic<uint64_t> m_rotation_count{0};
+  // Rotation count of the log files in m_timestamp_to_file_map
+  uint64_t m_loaded_rotation_count{0};
+  bool m_current_log_empty{false};
+  std::shared_ptr<json_reader::PinnedFile> m_current_handle;
+  std::atomic<bool> m_current_log_has_timestamp{false};
 };
 
 }  // namespace audit_log_filter

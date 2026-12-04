@@ -23,6 +23,7 @@
 #include "components/audit_log_filter/audit_error_log.h"
 #include "components/audit_log_filter/audit_keyring.h"
 #include "components/audit_log_filter/audit_log_filter.h"
+#include "components/audit_log_filter/audit_log_reader.h"
 #include "components/audit_log_filter/log_record_formatter/base.h"
 #include "components/audit_log_filter/sys_vars.h"
 
@@ -100,13 +101,13 @@ LogWriter<AuditLogHandlerType::File>::~LogWriter() {
                     SysVars::get_file_dir().c_str());
     return;
   }
-  auto rotation_result = std::make_unique<log_writer::FileRotationResult>();
-  FileHandle::rotate(current_log_path, rotation_result.get());
+  FileRotationResult rotation_result{};
+  m_file_handle.rotate(current_log_path, &rotation_result);
 
-  if (rotation_result->error_code != 0) {
+  if (rotation_result.error_code != 0) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
-                    rotation_result->error_code,
-                    rotation_result->status_string.c_str());
+                    rotation_result.error_code,
+                    rotation_result.status_string.c_str());
   }
 }
 
@@ -128,16 +129,27 @@ bool LogWriterFile::open() noexcept {
                     SysVars::get_file_dir().c_str());
     return false;
   }
-  auto rotation_result = std::make_unique<log_writer::FileRotationResult>();
-  FileHandle::rotate(current_log_path, rotation_result.get());
+  FileRotationResult rotation_result{};
+  m_file_handle.rotate(current_log_path, &rotation_result);
 
-  if (rotation_result->error_code != 0) {
+  if (rotation_result.error_code != 0) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
-                    rotation_result->error_code,
-                    rotation_result->status_string.c_str());
+                    rotation_result.error_code,
+                    rotation_result.status_string.c_str());
     return false;
   }
 
+  if (SysVars::get_format_type() == AuditLogFormatType::Json ||
+      SysVars::get_format_type() == AuditLogFormatType::Jsonl) {
+    try {
+      if (auto bookmark = AuditLogReader::recent_bookmark())
+        get_formatter()->resume_record_ids(std::move(bookmark->timestamp),
+                                           bookmark->id);
+    } catch (const std::exception &e) {
+      LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, e.what());
+      return false;
+    }
+  }
   return do_open_file();
 }
 
@@ -271,7 +283,10 @@ void LogWriterFile::write_payload(const std::string &payload) noexcept {
     m_file_writer->sync();
   }
 
-  const auto file_size_limit = SysVars::get_rotate_on_size();
+  auto file_size_limit = SysVars::get_rotate_on_size();
+  DBUG_EXECUTE_IF("audit_log_filter_rotate_startup_record", {
+    if (!get_audit_log_filter_instance() && m_is_opened) file_size_limit = 1;
+  });
 
   if (file_size_limit > 0 && !m_is_rotating &&
       file_size_limit < do_get_log_size()) {
@@ -328,6 +343,13 @@ size_t LogWriterFile::write_padding() {
   return written_size;
 }
 
+CurrentLog LogWriterFile::get_current_log(
+    [[maybe_unused]] const std::unique_lock<std::mutex> &lock) const {
+  assert(lock.owns_lock() && lock.mutex() == &m_write_mutex);
+  return {m_file_handle.get_file_path().filename().string(),
+          m_is_opened && m_is_log_empty};
+}
+
 uint64_t LogWriterFile::get_log_size() const noexcept {
   std::lock_guard<std::mutex> write_guard{m_write_mutex};
   return do_get_log_size();
@@ -343,18 +365,31 @@ void LogWriterFile::rotate(FileRotationResult *result) noexcept {
 }
 
 void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
+  FileRotationResult local_result{};
+  if (result == nullptr) result = &local_result;
+  std::filesystem::path current_log_path;
+  try {
+    current_log_path = m_file_handle.get_file_path();
+  } catch (const std::bad_alloc &) {
+    result->error_code = ENOMEM;
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE, ENOMEM,
+                    "Out of memory");
+    return;
+  }
   m_is_rotating = true;
-  const auto current_log_path = m_file_handle.get_file_path();
+
+  auto *filter = get_audit_log_filter_instance();
+  // Read sequences which open the current log from now on may open the new
+  // file
+  if (filter &&
+      !DBUG_EVALUATE_IF("audit_log_filter_skip_rotation_started_notification",
+                        true, false)) {
+    filter->on_audit_log_rotation_started();
+  }
 
   do_close_file();
 
-  std::unique_ptr<FileRotationResult> local_result;
-  if (result == nullptr) {
-    local_result = std::make_unique<FileRotationResult>();
-    result = local_result.get();
-  }
-
-  FileHandle::rotate(current_log_path, result);
+  m_file_handle.rotate(current_log_path, result);
 
   if (result->error_code != 0) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
@@ -364,7 +399,10 @@ void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
   do_open_file();
   m_is_rotating = false;
 
-  get_audit_log_filter_instance()->on_audit_log_rotated();
+  if (filter && !DBUG_EVALUATE_IF("audit_log_filter_skip_rotated_notification",
+                                  true, false)) {
+    filter->on_audit_log_rotated();
+  }
 }
 
 void LogWriterFile::prune() noexcept {
@@ -372,9 +410,10 @@ void LogWriterFile::prune() noexcept {
   do_prune();
 }
 
-void LogWriterFile::do_prune() noexcept {
+void LogWriterFile::do_prune() noexcept try {
   const auto log_max_size = SysVars::get_log_max_size();
   const auto prune_seconds = SysVars::get_log_prune_seconds();
+  bool is_file_removed = false;
 
   if (log_max_size > 0) {
     PruneFilesList log_file_list;
@@ -393,18 +432,25 @@ void LogWriterFile::do_prune() noexcept {
     }
 
     auto comparator = [](const PruneFileInfo &a, const PruneFileInfo &b) {
-      return a.age < b.age;
+      return b.rotation < a.rotation;
     };
 
+    DBUG_EXECUTE_IF("audit_log_filter_prune_alloc_failure",
+                    { throw std::bad_alloc(); });
     std::priority_queue<PruneFileInfo, PruneFilesList, decltype(comparator)>
-        file_queue{comparator, log_file_list};
+        file_queue{comparator, std::move(log_file_list)};
 
     while (current_logs_size > log_max_size && !file_queue.empty()) {
       const auto &entry = file_queue.top();
 
-      if (!FileHandle::remove_file(entry.path)) {
-        return;
+      if ((is_file_removed &&
+           DBUG_EVALUATE_IF("audit_log_filter_fail_next_prune_remove", true,
+                            false)) ||
+          !m_file_handle.remove_file(entry)) {
+        break;
       }
+
+      is_file_removed = true;
 
       current_logs_size =
           (entry.size < current_logs_size) ? current_logs_size - entry.size : 0;
@@ -418,8 +464,9 @@ void LogWriterFile::do_prune() noexcept {
     }
 
     for (const auto &entry : log_file_list) {
-      if (entry.age > std::chrono::seconds(prune_seconds)) {
-        FileHandle::remove_file(entry.path);
+      if (entry.age > std::chrono::seconds(prune_seconds) &&
+          m_file_handle.remove_file(entry)) {
+        is_file_removed = true;
       }
     }
   }
@@ -429,6 +476,13 @@ void LogWriterFile::do_prune() noexcept {
                                      SysVars::get_file_name(), total_size)) {
     SysVars::set_total_log_size(total_size);
   }
+
+  if (is_file_removed) {
+    if (auto *filter = get_audit_log_filter_instance())
+      filter->on_audit_log_pruned();
+  }
+} catch (...) {
+  LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, "Could not prune audit logs");
 }
 
 }  // namespace audit_log_filter::log_writer

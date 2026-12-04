@@ -14,7 +14,6 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA */
 
 #include "components/audit_log_filter/json_reader/file_reader_decrypting.h"
-#include "components/audit_log_filter/log_writer/file_name.h"
 
 #include "components/audit_log_filter/audit_encryption.h"
 #include "components/audit_log_filter/audit_error_log.h"
@@ -48,7 +47,7 @@ FileReaderDecrypting::~FileReaderDecrypting() {
   }
 }
 
-bool FileReaderDecrypting::init() noexcept {
+bool FileReaderDecrypting::init() noexcept try {
   if (m_cipher == nullptr) {
     LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
                     "EVP_aes_256_cbc init failed");
@@ -72,6 +71,8 @@ bool FileReaderDecrypting::init() noexcept {
   }
 
   return FileReaderDecoratorBase::init();
+} catch (const std::bad_alloc &) {
+  return false;
 }
 
 bool FileReaderDecrypting::open(FileInfo *file_info) noexcept {
@@ -161,7 +162,7 @@ bool FileReaderDecrypting::open(FileInfo *file_info) noexcept {
     return false;
   }
 
-  m_is_rotated = log_writer::FileName::from_path(file_info->name).is_rotated();
+  m_is_rotated = !file_info->is_current;
 
   return true;
 }

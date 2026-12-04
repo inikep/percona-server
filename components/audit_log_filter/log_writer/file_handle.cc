@@ -33,9 +33,11 @@
 #include <cstring>
 #include <ctime>
 #include <iomanip>
+#include <limits>
 #include <regex>
 #include <sstream>
 #include <string>
+#include "my_systime.h"
 
 namespace {
 const std::string kRotationTimeFormat{"%Y%m%dT%H%M%S"};
@@ -58,7 +60,7 @@ bool get_entry_file_size(const std::filesystem::directory_entry &entry,
 
 template <typename Callback>
 bool for_each_directory_entry(const std::string &working_dir_name,
-                              const Callback &callback) noexcept {
+                              const Callback &callback) noexcept try {
   std::error_code ec;
   auto it = std::filesystem::directory_iterator(working_dir_name, ec);
   const auto end = std::filesystem::directory_iterator{};
@@ -83,6 +85,8 @@ bool for_each_directory_entry(const std::string &working_dir_name,
   }
 
   return true;
+} catch (...) {
+  return false;
 }
 
 class FileHandleLockGuard {
@@ -285,7 +289,7 @@ uint64_t FileHandle::get_file_size() const noexcept {
   return size == MY_FILEPOS_ERROR ? 0 : static_cast<uint64_t>(size);
 }
 
-std::filesystem::path FileHandle::get_file_path() const noexcept {
+std::filesystem::path FileHandle::get_file_path() const {
   FileHandleLockGuard lock_guard{&m_lock};
   if (m_file < 0) {
     return {};
@@ -497,26 +501,11 @@ bool FileHandle::get_not_rotated_file_path(
     const std::string &working_dir_name, const std::string &file_name,
     std::filesystem::path &file_path) noexcept {
   file_path.clear();
-  const auto base_file_name = FileName::from_path(file_name).get_base_name();
-
-  if (base_file_name.empty()) {
-    return true;
-  }
-
+  if (file_name.empty()) return true;
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
-        if (!is_regular_file(entry)) {
-          return true;
-        }
-
-        if (entry.path().filename().string().find(base_file_name) ==
-            std::string::npos) {
-          return true;
-        }
-
-        const auto parsed_file_name =
-            FileName::from_path(entry.path().filename());
-        if (parsed_file_name.get_base_name() == base_file_name &&
-            !parsed_file_name.is_rotated()) {
+        if (is_regular_file(entry) &&
+            FileName::is_unrotated_name(entry.path().filename().string(),
+                                        file_name)) {
           file_path = entry.path();
           return false;
         }
@@ -532,24 +521,13 @@ bool FileHandle::get_total_log_size(const std::string &working_dir_name,
                                     const std::string &file_name,
                                     uint64_t &total_size) noexcept {
   total_size = 0;
-  auto base_name = std::filesystem::path{file_name}.filename();
-  while (base_name.has_extension()) {
-    base_name.replace_extension();
-  }
-
-  if (base_name.empty()) {
-    return true;
-  }
-
+  if (file_name.empty()) return true;
   uint64_t size = 0;
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
-        auto entry_file_name = entry.path().filename();
-
-        while (entry_file_name.has_extension()) {
-          entry_file_name.replace_extension();
-        }
-
-        if (is_regular_file(entry) && entry_file_name == base_name) {
+        const auto name = entry.path().filename().string();
+        if (is_regular_file(entry) &&
+            (FileName::is_unrotated_name(name, file_name) ||
+             FileName::archive_rotation(name, file_name))) {
           uintmax_t fsize = 0;
           if (get_entry_file_size(entry, fsize)) {
             size += fsize;
@@ -564,9 +542,17 @@ bool FileHandle::get_total_log_size(const std::string &working_dir_name,
   return true;
 }
 
-bool FileHandle::remove_file(const std::filesystem::path &path) noexcept {
+bool FileHandle::remove_file(const PruneFileInfo &entry) noexcept try {
+  auto [it, inserted] = m_pruned_sequences.try_emplace(entry.rotation.label, 0);
   std::error_code ec;
-  return std::filesystem::remove(path, ec);
+  if (!std::filesystem::remove(entry.path, ec)) {
+    if (inserted) m_pruned_sequences.erase(it);
+    return false;
+  }
+  it->second = std::max(it->second, entry.rotation.seq);
+  return true;
+} catch (...) {
+  return false;
 }
 
 bool FileHandle::remove_file_footer(
@@ -625,7 +611,9 @@ bool FileHandle::remove_file_footer(
 }
 
 void FileHandle::rotate(const std::filesystem::path &current_file_path,
-                        FileRotationResult *result) noexcept {
+                        FileRotationResult *result) noexcept try {
+  DBUG_EXECUTE_IF("audit_log_filter_rotate_alloc_failure",
+                  { throw std::bad_alloc(); });
   std::error_code ec;
   if (!std::filesystem::exists(current_file_path, ec)) {
     result->error_code = ec.value();
@@ -643,6 +631,8 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
         SysVars::get_debug_time_point_for_rotation());
   });
 
+  DBUG_EXECUTE_IF("audit_log_filter_first_dst_hour", { t = 1351383300; });
+  DBUG_EXECUTE_IF("audit_log_filter_second_dst_hour", { t = 1351386900; });
   const auto filename_str = current_file_path.filename().string();
   auto first_ext_pos = filename_str.find_first_of('.');
 
@@ -656,26 +646,52 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
     extensions_str = filename_str.substr(first_ext_pos);
   }
 
-  std::filesystem::path new_file_path;
-  std::string new_file_name_str;
-  std::size_t seq = 0;
-
-  do {
-    std::string seq_str;
-    if (seq != 0) {
-      seq_str = "-" + std::to_string(seq);
+  std::tm local_time{};
+  if (!localtime_r(&t, &local_time)) {
+    result->error_code = EOVERFLOW;
+    result->status_string.clear();
+    return;
+  }
+  std::ostringstream time_field;
+  time_field << std::put_time(&local_time, kRotationTimeFormat.c_str());
+  const auto label = time_field.str();
+  const auto rotation_prefix = base_file_name_str + "." + label;
+  const auto reserved = m_pruned_sequences.find(label);
+  bool advance_sequence = reserved != m_pruned_sequences.end();
+  std::size_t seq = advance_sequence ? reserved->second : 0;
+  // A change of compression or encryption key changes the pathname but
+  // belongs to the same sequence of rotations.
+  const auto &configured = SysVars::get_file_name();
+  std::filesystem::directory_iterator it(current_file_path.parent_path(), ec);
+  for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+    const auto name = it->path().filename().string();
+    if (!name.starts_with(rotation_prefix)) continue;
+    const auto rotation = FileName::archive_rotation(name, configured);
+    if (rotation) {
+      seq = std::max(seq, rotation->seq);
+      advance_sequence = true;
     }
-    seq++;
-
-    std::stringstream new_file_name;
-    new_file_name << base_file_name_str << "."
-                  << std::put_time(std::localtime(&t),
-                                   kRotationTimeFormat.c_str())
-                  << seq_str << extensions_str;
-    new_file_name_str = new_file_name.str();
-
-    new_file_path = current_file_path;
+  }
+  if (ec) {
+    result->error_code = ec.value();
+    result->status_string = ec.message();
+    return;
+  }
+  auto new_file_path = current_file_path;
+  std::string new_file_name_str;
+  do {
+    if (advance_sequence) {
+      if (seq == std::numeric_limits<std::size_t>::max()) {
+        ec = std::make_error_code(std::errc::value_too_large);
+        break;
+      }
+      ++seq;
+    }
+    new_file_name_str = rotation_prefix;
+    if (seq != 0) new_file_name_str += "-" + std::to_string(seq);
+    new_file_name_str += extensions_str;
     new_file_path.replace_filename(new_file_name_str);
+    advance_sequence = true;
   } while (std::filesystem::exists(new_file_path, ec));
 
   if (ec) {
@@ -689,10 +705,16 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
   result->error_code = ec.value();
 
   if (result->error_code == 0) {
-    result->status_string = new_file_name_str;
+    result->status_string = std::move(new_file_name_str);
   } else {
     result->status_string = ec.message();
   }
+} catch (const std::bad_alloc &) {
+  result->error_code = ENOMEM;
+  result->status_string.clear();
+} catch (...) {
+  result->error_code = EIO;
+  result->status_string.clear();
 }
 
 bool FileHandle::get_prune_files(const std::string &working_dir_name,
@@ -700,11 +722,7 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
                                  PruneFilesList &prune_files) noexcept {
   prune_files.clear();
 
-  const auto base_file_name = FileName::from_path(file_name).get_base_name();
-
-  if (base_file_name.empty()) {
-    return true;
-  }
+  if (file_name.empty()) return true;
 
   auto time_now = std::chrono::system_clock::now();
 
@@ -716,20 +734,13 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
   });
 
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
-        if (is_regular_file(entry) &&
-            entry.path().filename().string().find(base_file_name) !=
-                std::string::npos) {
-          auto parsed_file_name = FileName::from_path(entry.path().filename());
-
-          if (parsed_file_name.is_rotated()) {
-            auto timestamp =
-                parsed_file_name.get_rotation_time().timestamp.value();
-            uintmax_t fsize = 0;
-            if (get_entry_file_size(entry, fsize)) {
-              prune_files.push_back(
-                  {entry.path(), fsize, time_now - timestamp});
-            }
-          }
+        if (is_regular_file(entry)) {
+          const auto rotation = FileName::archive_rotation(
+              entry.path().filename().string(), file_name);
+          uintmax_t fsize = 0;
+          if (rotation && get_entry_file_size(entry, fsize))
+            prune_files.push_back({entry.path(), fsize,
+                                   time_now - *rotation->timestamp, *rotation});
         }
         return true;
       })) {
@@ -744,18 +755,14 @@ bool FileHandle::get_log_names_list(
     std::vector<std::string> &log_names) noexcept {
   log_names.clear();
 
-  auto base_file_name =
-      std::filesystem::path{file_name}.replace_extension().string();
-
-  if (base_file_name.empty()) {
-    return true;
-  }
+  if (file_name.empty()) return true;
 
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
         const auto name = entry.path().filename().string();
 
         if (is_regular_file(entry) &&
-            name.find(base_file_name) != std::string::npos) {
+            (FileName::is_unrotated_name(name, file_name) ||
+             FileName::archive_rotation(name, file_name))) {
           log_names.push_back(name);
         }
         return true;
