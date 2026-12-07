@@ -162,18 +162,10 @@ TableResult AuditLogFilter::get_next_pk_value(TableAccessContext *ta_context,
   return TableResult::Ok;
 }
 
-TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
+TableResult AuditLogFilter::load_filters(const OpenAuditTable &table,
+                                         AuditRulesContainer &container,
                                          std::string &error_message) noexcept {
   container.clear();
-
-  DBUG_EXECUTE_IF("audit_log_filter_fail_filters_flush",
-                  { return TableResult::Fail; });
-
-  auto ta_context = open_table();
-
-  if (ta_context == nullptr) {
-    return TableResult::Fail;
-  }
 
   my_service<SERVICE_TYPE(mysql_charset)> charset_srv(
       "mysql_charset", SysVars::get_comp_registry_srv());
@@ -190,7 +182,7 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
   my_service<SERVICE_TYPE(field_any_access_v1)> any_srv(
       "field_any_access_v1", SysVars::get_comp_registry_srv());
 
-  if (scan_srv->init(ta_context->ta_session, ta_context->ta_table)) {
+  if (scan_srv->init(table.ta_session, table.ta_table)) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_FULL_SCAN_INIT_FAILURE,
                     get_table_name());
     return TableResult::Fail;
@@ -208,27 +200,27 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
 
   int scan_status;
   while (true) {
-    scan_status = scan_srv->next(ta_context->ta_session, ta_context->ta_table);
+    scan_status = scan_srv->next(table.ta_session, table.ta_table);
     DBUG_EXECUTE_IF("audit_log_filter_fail_filter_scan", {
       if (!container.empty()) scan_status = HA_ERR_GENERIC;
     });
     if (scan_status == HA_ERR_RECORD_DELETED) continue;
     if (scan_status != 0) break;
 
-    if (integer_srv->get(ta_context->ta_session, ta_context->ta_table,
+    if (integer_srv->get(table.ta_session, table.ta_table,
                          kAuditLogFilterFilterId, &filter_id)) {
       LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_READ_FIELD_FAILURE,
                       get_table_name(), "filter_id");
       return TableResult::Fail;
     }
-    if (varchar_srv->get(ta_context->ta_session, ta_context->ta_table,
-                         kAuditLogFilterName, filter_name_value.get())) {
+    if (varchar_srv->get(table.ta_session, table.ta_table, kAuditLogFilterName,
+                         filter_name_value.get())) {
       LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_READ_FIELD_FAILURE,
                       get_table_name(), "filter");
       return TableResult::Fail;
     }
-    if (any_srv->get(ta_context->ta_session, ta_context->ta_table,
-                     kAuditLogFilterFilter, filter_filter_value.get())) {
+    if (any_srv->get(table.ta_session, table.ta_table, kAuditLogFilterFilter,
+                     filter_filter_value.get())) {
       LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_READ_FIELD_FAILURE,
                       get_table_name(), "filter");
       return TableResult::Fail;
@@ -270,7 +262,7 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
     }
   }
 
-  if (!finish_scan(scan_srv, *ta_context, scan_status, error_message)) {
+  if (!finish_scan(scan_srv, table, scan_status, error_message)) {
     return TableResult::Fail;
   }
 
