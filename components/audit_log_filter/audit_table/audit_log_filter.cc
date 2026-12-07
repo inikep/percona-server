@@ -18,6 +18,7 @@
 #include "components/audit_log_filter/audit_rule_parser.h"
 #include "components/audit_log_filter/sys_vars.h"
 
+#include "my_base.h"
 #include "my_dbug.h"
 
 namespace audit_log_filter::audit_table {
@@ -205,10 +206,14 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
 
   bool has_parse_error = false;
 
+  int scan_status;
   while (true) {
-    if (scan_srv->next(ta_context->ta_session, ta_context->ta_table)) {
-      break;
-    }
+    scan_status = scan_srv->next(ta_context->ta_session, ta_context->ta_table);
+    DBUG_EXECUTE_IF("audit_log_filter_fail_filter_scan", {
+      if (!container.empty()) scan_status = HA_ERR_GENERIC;
+    });
+    if (scan_status == HA_ERR_RECORD_DELETED) continue;
+    if (scan_status != 0) break;
 
     if (integer_srv->get(ta_context->ta_session, ta_context->ta_table,
                          kAuditLogFilterFilterId, &filter_id)) {
@@ -265,9 +270,7 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
     }
   }
 
-  if (scan_srv->end(ta_context->ta_session, ta_context->ta_table)) {
-    LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_FULL_SCAN_END_FAILURE,
-                    get_table_name());
+  if (!finish_scan(scan_srv, *ta_context, scan_status, error_message)) {
     return TableResult::Fail;
   }
 
