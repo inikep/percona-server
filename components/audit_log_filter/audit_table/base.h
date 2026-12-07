@@ -84,6 +84,10 @@ class AuditTableBase {
    */
   std::unique_ptr<TableAccessContext> open_table() noexcept;
 
+  bool finish_scan(SERVICE_TYPE(table_access_scan_v1) *scan,
+                   const TableAccessContext &context, int scan_status,
+                   std::string &error_message) noexcept;
+
  private:
   /**
    * @brief Get table name.

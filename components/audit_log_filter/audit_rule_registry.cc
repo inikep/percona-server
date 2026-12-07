@@ -145,7 +145,8 @@ bool AuditRuleRegistry::load(std::string &error_message) noexcept {
   bool is_success =
       (audit_log_filter.load_filters(tmp_rules, error_message) ==
        audit_table::TableResult::Ok) &&
-      (audit_log_user.load_users(tmp_users) == audit_table::TableResult::Ok);
+      (audit_log_user.load_users(tmp_users, error_message) ==
+       audit_table::TableResult::Ok);
 
 #ifndef NDEBUG
   MYSQL_THD thd = nullptr;

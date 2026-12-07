@@ -14,6 +14,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA */
 
 #include "base.h"
+#include "my_base.h"
 #include "components/audit_log_filter/audit_error_log.h"
 #include "components/audit_log_filter/sys_vars.h"
 
@@ -39,6 +40,25 @@ TableAccessContext::~TableAccessContext() {
   }
 
   thd = nullptr;
+}
+
+bool AuditTableBase::finish_scan(SERVICE_TYPE(table_access_scan_v1) *scan,
+                                 const TableAccessContext &context,
+                                 int scan_status,
+                                 std::string &error_message) noexcept {
+  const int end_status = scan->end(context.ta_session, context.ta_table);
+  if (scan_status != HA_ERR_END_OF_FILE) {
+    error_message = std::string("Failed to scan ") + get_table_name() +
+                    " (handler error " + std::to_string(scan_status) + ")";
+    LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, error_message.c_str());
+    return false;
+  }
+  if (end_status != 0) {
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_FULL_SCAN_END_FAILURE,
+                    get_table_name());
+    return false;
+  }
+  return true;
 }
 
 std::unique_ptr<TableAccessContext> AuditTableBase::open_table() noexcept {
