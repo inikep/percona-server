@@ -745,10 +745,12 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
       return 0;
     }
   } else {
+    const bool first_lookup = must_resolve_rule || rule_cache == nullptr;
+    bool snapshot_current;
     auto resolve = [&]() -> bool {
       std::string rule_name;
       filter_rule = m_audit_rules_registry->resolve_rule_for_user(
-          user_name, user_host, &rule_name);
+          user_name, user_host, &rule_name, &snapshot_current, first_lookup);
 
       if (filter_rule == nullptr) {
         if (rule_name.empty()) {
@@ -786,6 +788,9 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
 
       if (reload_pending) may_cache = false;
     }
+
+    // A transient failure can leave a prior snapshot usable until the retry.
+    may_cache = may_cache && snapshot_current;
 
     if (!resolved) {
       SysVars::set_session_filter_id(thd, 0);

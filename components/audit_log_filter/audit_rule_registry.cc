@@ -18,6 +18,7 @@
 #include "components/audit_log_filter/audit_rule.h"
 #include "components/audit_log_filter/sys_vars.h"
 #include "my_dbug.h"
+#include "scope_guard.h"
 
 #ifndef NDEBUG
 #include <mysql/components/component_implementation.h>
@@ -61,25 +62,18 @@ std::shared_ptr<AuditRule> AuditRuleRegistry::get_rule(
 
 std::shared_ptr<AuditRule> AuditRuleRegistry::resolve_rule_for_user(
     const std::string &user_name, const std::string &host_name,
-    std::string *rule_name) noexcept {
+    std::string *rule_name, bool *snapshot_current,
+    bool first_lookup) noexcept {
   if (rule_name != nullptr) {
     rule_name->clear();
   }
 
-  if (!m_is_initialised) {
-    m_is_initialised = true;
-    std::string error_msg;
-    if (!load(error_msg)) {
-      log_load_failure(error_msg);
-      // fail only when there is no prior good snapshot; otherwise keep using
-      // the old one
-      if (load_version() == 0) {
-        return nullptr;
-      }
-    }
-  }
-
+  ensure_loaded(first_lookup);
   std::shared_lock lock(m_registry_mutex);
+  if (snapshot_current != nullptr) {
+    *snapshot_current =
+        m_loaded_generation.load() == m_requested_generation.load();
+  }
 
   auto user_it = m_audit_users.find(std::make_pair(user_name, host_name));
   if (user_it == m_audit_users.end()) {
@@ -101,17 +95,7 @@ std::shared_ptr<AuditRule> AuditRuleRegistry::resolve_rule_for_user(
 bool AuditRuleRegistry::lookup_rule_name(const std::string &user_name,
                                          const std::string &host_name,
                                          std::string &rule_name) noexcept {
-  if (!m_is_initialised) {
-    m_is_initialised = true;
-    std::string error_msg;
-    if (!load(error_msg)) {
-      log_load_failure(error_msg);
-      if (load_version() == 0) {
-        return false;
-      }
-    }
-  }
-
+  ensure_loaded(false);
   std::shared_lock lock(m_registry_mutex);
 
   if (m_audit_users.count(std::make_pair(user_name, host_name)) != 0) {
@@ -129,11 +113,36 @@ bool AuditRuleRegistry::lookup_rule_name(const std::string &user_name,
   return false;
 }
 
-void AuditRuleRegistry::invalidate() noexcept { m_is_initialised = false; }
+void AuditRuleRegistry::invalidate() noexcept { ++m_requested_generation; }
+
+void AuditRuleRegistry::ensure_loaded(bool first_lookup) noexcept {
+  const auto generation = m_requested_generation.load();
+  if (m_loaded_generation.load() == generation || is_reload_in_progress() ||
+      m_lazy_loading.test_and_set()) {
+    return;
+  }
+  const auto release_loader =
+      create_scope_guard([this] { m_lazy_loading.clear(); });
+  if (m_loaded_generation.load() == generation ||
+      !m_retry.may_retry(generation, first_lookup,
+                         AuditRuleLoadRetry::Clock::now())) {
+    return;
+  }
+
+  const auto published_version = load_version();
+  std::string error_message;
+  if (!load(error_message) &&
+      m_retry.record_failure(generation, published_version,
+                             AuditRuleLoadRetry::Clock::now())) {
+    log_load_failure(error_message);
+  }
+}
 
 bool AuditRuleRegistry::load(std::string &error_message) noexcept {
   m_loads_in_progress.fetch_add(1, std::memory_order_release);
   const auto load_ticket = m_load_ticket.fetch_add(1) + 1;
+  // Only a publication that started reading after an invalidation can serve it.
+  const auto generation = m_requested_generation.load();
 
   audit_table::AuditLogFilter audit_log_filter{
       SysVars::get_config_database_name()};
@@ -170,6 +179,7 @@ bool AuditRuleRegistry::load(std::string &error_message) noexcept {
       m_audit_users.swap(tmp_users);
       m_audit_filter_rules.swap(tmp_rules);
       m_applied_load_ticket = load_ticket;
+      m_loaded_generation.store(generation);
       m_load_version.fetch_add(1, std::memory_order_release);
     }
 
