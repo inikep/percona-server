@@ -47,8 +47,6 @@
 #include <mysql/components/services/event_tracking_stored_program_service.h>
 #include <mysql/components/services/event_tracking_table_access_service.h>
 
-#include <mysql/psi/mysql_memory.h>
-
 #include "my_sqlcommand.h"
 #include "sql/mysqld.h"
 #include "sql/sql_class.h"
@@ -420,9 +418,9 @@ static std::array udfs_list{
  *         code otherwise
  */
 mysql_service_status_t audit_log_filter_init() try {
-  auto *all_mem_info = get_all_memory_info();
-  mysql_memory_register(AUDIT_LOG_FILTER_PSI_CATEGORY, all_mem_info,
-                        sizeof(*all_mem_info) / sizeof(PSI_memory_info));
+  const auto [instruments, count] = get_memory_instruments();
+  mysql_service_psi_memory_v2->register_memory(AUDIT_LOG_FILTER_PSI_CATEGORY,
+                                               instruments, count);
 
   log_bi = mysql_service_log_builtins;
   log_bs = mysql_service_log_builtins_string;
@@ -1524,7 +1522,8 @@ REQUIRES_SERVICE(registry), REQUIRES_SERVICE(log_builtins),
     REQUIRES_SERVICE(mysql_thd_attributes),
     REQUIRES_SERVICE(mysql_current_thread_reader),
     REQUIRES_SERVICE(mysql_string_get_data_in_charset),
-    REQUIRES_SERVICE(mysql_string_factory), REQUIRES_PSI_MEMORY_SERVICE,
+    REQUIRES_SERVICE(mysql_string_factory),
+    REQUIRES_SERVICE_IMPLEMENTATION(psi_memory_v2, performance_schema),
     END_COMPONENT_REQUIRES();
 
 BEGIN_COMPONENT_METADATA(component_audit_log_filter)
