@@ -68,6 +68,15 @@ bool read_rule_tables(audit_table::AuditLogFilter::AuditRulesContainer &rules,
   return accounts.load_users(tables->related, users, error_message) ==
          audit_table::TableResult::Ok;
 }
+
+// The tables are read by a child session on the thread of the caller, which
+// waits for it. A session which holds any metadata lock on one of the tables
+// leaves the lazy load to a later event: see is_used_by_caller().
+bool caller_uses_rule_tables() {
+  const auto *db = SysVars::get_config_database_name();
+  return audit_table::AuditLogFilter{db}.is_used_by_caller() ||
+         audit_table::AuditLogUser{db}.is_used_by_caller();
+}
 }  // namespace
 
 std::shared_ptr<AuditRule> AuditRuleRegistry::get_rule(
@@ -141,9 +150,12 @@ void AuditRuleRegistry::ensure_loaded(bool first_lookup) noexcept {
   }
   const auto release_loader =
       create_scope_guard([this] { m_lazy_loading.clear(); });
-  if (m_loaded_generation.load() == generation ||
-      !m_retry.may_retry(generation, first_lookup,
-                         AuditRuleLoadRetry::Clock::now())) {
+  bool may_retry = m_retry.may_retry(generation, first_lookup,
+                                     AuditRuleLoadRetry::Clock::now());
+  DBUG_EXECUTE_IF("audit_log_filter_retry_load_without_delay",
+                  may_retry = true;);
+  if (m_loaded_generation.load() == generation || !may_retry ||
+      caller_uses_rule_tables()) {
     return;
   }
 
